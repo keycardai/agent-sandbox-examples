@@ -225,10 +225,14 @@ sandbox-base.
 `local/out/agents/<user ID>/scenario.values.yaml` for each person's
 sandbox, with that person's answers. It passes each after the other values
 files. The sandbox controller does not change a pod that
-exists. When the sandbox's template changes, such as after you choose
-another demo or change a file in the scenario's directory, `run` deletes the
-pod and the controller creates it again.
-`run` also replaces a pod whose agent exited.
+exists, and the proxy reads its configuration only at start-up. Once a pod
+is Ready, `run` records on it the versions of the sandbox's template and the
+proxy's ConfigMap, in the annotation `keycard.ai/sandbox-version`. When
+either changes, such as after you choose another demo, change a file in the
+scenario's directory, or zone-setup replaces the agent's token credential,
+`run` deletes the pod and the controller creates it again.
+`run` also replaces a pod whose agent exited, and a pod without the
+annotation, such as one left by a run that stopped before the pod was Ready.
 
 ## The pi scenario
 
