@@ -710,9 +710,9 @@ SOFTWARE.
 
 
 ----------------------------------------------------------------------------
-github.com/go-jose/go-jose/v4 v4.1.4
+github.com/go-jose/go-jose/v4 v4.1.6
 License: Apache-2.0
-Source: https://github.com/go-jose/go-jose/blob/v4.1.4/LICENSE
+Source: https://github.com/go-jose/go-jose/blob/v4.1.6/LICENSE
 
 
                                  Apache License
@@ -919,9 +919,9 @@ Source: https://github.com/go-jose/go-jose/blob/v4.1.4/LICENSE
 
 
 ----------------------------------------------------------------------------
-github.com/go-jose/go-jose/v4/json v4.1.4
+github.com/go-jose/go-jose/v4/json v4.1.6
 License: BSD-3-Clause
-Source: https://github.com/go-jose/go-jose/blob/v4.1.4/json/LICENSE
+Source: https://github.com/go-jose/go-jose/blob/v4.1.6/json/LICENSE
 
 Copyright (c) 2012 The Go Authors. All rights reserved.
 
@@ -2019,9 +2019,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ----------------------------------------------------------------------------
-golang.org/x/sync/errgroup v0.23.0
+golang.org/x/sync/errgroup v0.25.0
 License: BSD-3-Clause
-Source: https://cs.opensource.google/go/x/sync/+/v0.23.0:LICENSE
+Source: https://cs.opensource.google/go/x/sync/+/v0.25.0:LICENSE
 
 Copyright 2009 The Go Authors.
 
@@ -2053,9 +2053,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ----------------------------------------------------------------------------
-golang.org/x/sys/unix v0.48.0
+golang.org/x/sys/unix v0.50.0
 License: BSD-3-Clause
-Source: https://cs.opensource.google/go/x/sys/+/v0.48.0:LICENSE
+Source: https://cs.opensource.google/go/x/sys/+/v0.50.0:LICENSE
 
 Copyright 2009 The Go Authors.
 
