@@ -105,6 +105,10 @@ type ScenarioResource struct {
 	// written. They need Credential to name a secret input.
 	Username            string                         `yaml:"username"`
 	CredentialPlacement *zonesetup.CredentialPlacement `yaml:"credential_placement"`
+	// Echo says that the resource's URL echoes the request, as
+	// https://httpbin.org/anything does. sandbox check then checks where the
+	// proxy wrote the credential. It needs Credential to name a secret input.
+	Echo bool `yaml:"echo"`
 }
 
 // ScenarioAgent is the agent container.
@@ -336,12 +340,13 @@ func (s *Scenario) check() error {
 }
 
 // check checks the resource's username and credential_placement as
-// zone-setup does. kinds holds the kind of each input, by id.
+// zone-setup does, and that echo has a stored secret to compare. kinds holds
+// the kind of each input, by id.
 func (r ScenarioResource) check(i int, kinds map[string]string) error {
 	values := zonesetup.ResourceValues{Username: r.Username, CredentialPlacement: r.CredentialPlacement}
-	if (r.Username != "" || r.CredentialPlacement != nil) && kinds[r.Credential] != inputSecret {
-		return fmt.Errorf("%w: resources[%d]: username and credential_placement need credential to name a secret input",
-			ErrScenario, i)
+	if (r.Username != "" || r.CredentialPlacement != nil || r.Echo) && kinds[r.Credential] != inputSecret {
+		return fmt.Errorf("%w: resources[%d]: username, credential_placement and echo need credential to name "+
+			"a secret input", ErrScenario, i)
 	}
 	if key, problem := values.CredentialProblem(); problem != "" {
 		return fmt.Errorf("%w: resources[%d].%s %s", ErrScenario, i, key, problem)

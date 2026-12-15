@@ -574,7 +574,7 @@ func TestSessionReload(t *testing.T) {
 // keycard+ placement prefix, which zone-setup refuses. With the demo's
 // username, the same text is a password, which it accepts.
 func TestProblemsReadTheDemosCredentials(t *testing.T) {
-	const clientID, apiKeyName = "sa-1", "api-key"
+	const apiKeyName = "api-key"
 	t.Parallel()
 	const resource = "{identifier: https://api.example.com, name: Example, credential: api-key}"
 	for _, tc := range []struct {
@@ -591,7 +591,7 @@ func TestProblemsReadTheDemosCredentials(t *testing.T) {
 			keychain.secrets[managementName] = goodSecret
 			keychain.secrets[apiKeyName] = "keycard+header:X-Key:k3y"
 			local.Store = sandbox.NewStore(sandbox.NoConfig, &sandbox.Config{
-				Account: sandbox.ConfigAccount{APIURL: "https://127.0.0.1", ClientID: clientID, Secret: managementName},
+				Account: sandbox.ConfigAccount{APIURL: localAPI, ClientID: clientID, Secret: managementName},
 				Zone:    sandbox.ConfigZone{ID: zoneID, URL: zoneURL},
 				Agents:  sandbox.ConfigAgents{Default: email},
 				Demo: sandbox.ConfigDemo{
@@ -613,3 +613,7 @@ func TestProblemsReadTheDemosCredentials(t *testing.T) {
 		})
 	}
 }
+
+// localAPI and clientID are a management API and service account the tests
+// never reach.
+const localAPI, clientID = "https://127.0.0.1", "sa-1"

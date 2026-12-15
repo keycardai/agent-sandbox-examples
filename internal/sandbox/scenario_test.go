@@ -161,7 +161,7 @@ func TestLoadScenario(t *testing.T) {
 			body: "title: T\ninputs: [{id: gh, kind: github}]\nresources: [{identifier: https://a.example.com, " +
 				"credential: gh, credential_placement: {type: keycard-api-key, in: header, name: X-Key}}]\n" +
 				"run: {mode: checks}\n",
-			wantText: "resources[0]: username and credential_placement need credential to name a secret input",
+			wantText: "resources[0]: username, credential_placement and echo need credential to name a secret input",
 		},
 		{
 			name: "placement zone-setup refuses",
