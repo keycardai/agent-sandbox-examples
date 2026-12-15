@@ -12,7 +12,17 @@ import (
 	"github.com/keycardai/agent-sandbox-examples/internal/zonesetup"
 )
 
-const openRouterKey = "OPENROUTER_API_KEY"
+const (
+	openRouterKey = "OPENROUTER_API_KEY"
+	// clientName is the username of a password secret.
+	clientName = "client-1"
+)
+
+// apiKeyHeader is a keycard-api-key placement in the X-Key header, as a
+// flow-style resource key.
+//
+//nolint:gosec // G101: a placement names where a key goes, not the key.
+const apiKeyHeader = "credential_placement: {type: keycard-api-key, in: header, name: X-Key}"
 
 // exactlyOneSource is the error text for a resource with zero or more than
 // one credential source.
@@ -52,6 +62,12 @@ func TestParseExample(t *testing.T) {
 			{Identifier: "https://api.github.com", Name: "GitHub", Prefix: true, CredentialProvider: "github"},
 			{Identifier: "https://github.com", Name: "GitHub git", Prefix: true, CredentialProvider: "github"},
 			{Identifier: "https://openrouter.ai/api/v1", Name: "OpenRouter", Prefix: true, SecretEnv: openRouterKey},
+			{ //nolint:gosec // G101: SecretEnv names a variable, not a credential.
+				Identifier: "https://api.example.com", Name: "Example", Prefix: true, SecretEnv: "EXAMPLE_API_KEY",
+				CredentialPlacement: &zonesetup.CredentialPlacement{
+					Type: zonesetup.PlacementAPIKey, In: "header", Name: "X-Api-Key",
+				},
+			},
 		},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -78,14 +94,18 @@ const (
 	wrongType   = "a value has the wrong type at line"
 )
 
+// parseCase is a values file, and either the error text ParseValues must
+// return for it, or a check of what it returns.
+type parseCase struct {
+	name      string
+	doc       string
+	wantField string
+	check     func(*zonesetup.Values) bool
+}
+
 func TestParseValues(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
-		name      string
-		doc       string
-		wantField string
-		check     func(*zonesetup.Values) bool
-	}{
+	runParseCases(t, []parseCase{
 		{
 			name:  "a namespace YAML 1.1 reads as a boolean",
 			doc:   minimal + "namespace: no\n",
@@ -296,7 +316,107 @@ func TestParseValues(t *testing.T) {
 			wantField: "client_secret_env is not an environment variable name",
 		},
 		{name: "a display-name email", doc: minimal + "users: [{email: A <a@x.io>}]\n", wantField: "users[0].email"},
-	}
+	})
+}
+
+// TestParseCredentialPlacement checks username and credential_placement
+// against the token types the zone can issue for a stored secret.
+func TestParseCredentialPlacement(t *testing.T) {
+	t.Parallel()
+	runParseCases(t, []parseCase{
+		{
+			name: "a keycard-password placement with a username",
+			doc: minimal + "resources: [{identifier: r, secret_env: K, username: client-1, credential_placement: " +
+				"{type: keycard-password, username: {in: header, name: X-Client-Id}, " +
+				"password: {in: query, name: client_secret}}}]\n",
+			check: func(v *zonesetup.Values) bool {
+				return v.Resources[0].Username == clientName && *v.Resources[0].CredentialPlacement ==
+					zonesetup.CredentialPlacement{
+						Type:     zonesetup.PlacementPassword,
+						Username: zonesetup.PlacementEntry{In: "header", Name: "X-Client-Id"},
+						Password: zonesetup.PlacementEntry{In: "query", Name: "client_secret"},
+					}
+			},
+		},
+		{
+			name: "a username alone is a Basic password",
+			doc:  minimal + "resources: [{identifier: r, secret_env: K, username: client-1}]\n",
+			check: func(v *zonesetup.Values) bool {
+				return v.Resources[0].Username == clientName && v.Resources[0].CredentialPlacement == nil
+			},
+		},
+		{
+			name:      "a placement with a credential provider",
+			doc:       minimal + "resources: [{identifier: r, credential_provider: p, " + apiKeyHeader + "}]\n",
+			wantField: "resources[0]: username and credential_placement need secret_env or secret_file",
+		},
+		{
+			name:      "a username with a credential provider",
+			doc:       minimal + "resources: [{identifier: r, credential_provider: p, username: u}]\n",
+			wantField: "resources[0]: username and credential_placement need secret_env or secret_file",
+		},
+		{
+			name:      "a keycard-api-key placement with a username",
+			doc:       minimal + "resources: [{identifier: r, secret_env: K, username: u, " + apiKeyHeader + "}]\n",
+			wantField: "resources[0].credential_placement.type must be keycard-password",
+		},
+		{
+			name: "a keycard-password placement without a username",
+			doc: minimal + "resources: [{identifier: r, secret_env: K, credential_placement: " +
+				"{type: keycard-password, username: {in: header, name: A}, password: {in: header, name: B}}}]\n",
+			wantField: "resources[0].username is required with a keycard-password placement",
+		},
+		{
+			name: "a keycard-password placement that puts both values in one place",
+			doc: minimal + "resources: [{identifier: r, secret_env: K, username: u, credential_placement: " +
+				"{type: keycard-password, username: {in: header, name: X-Key}, password: {in: header, name: x-key}}}]\n",
+			wantField: "resources[0].credential_placement puts the username and the password in the same place",
+		},
+		{
+			name: "a keycard-password value in a cookie",
+			doc: minimal + "resources: [{identifier: r, secret_env: K, username: u, credential_placement: " +
+				"{type: keycard-password, username: {in: cookie, name: A}, password: {in: header, name: B}}}]\n",
+			wantField: "resources[0].credential_placement.username.in must be header or query",
+		},
+		{
+			name: "a keycard-api-key placement in the body",
+			doc: minimal + "resources: [{identifier: r, secret_env: K, " +
+				"credential_placement: {type: keycard-api-key, in: body, name: key}}]\n",
+			wantField: "resources[0].credential_placement.in must be header, query, cookie or scheme",
+		},
+		{
+			name: "a keycard-api-key name with a space",
+			doc: minimal + "resources: [{identifier: r, secret_env: K, " +
+				"credential_placement: {type: keycard-api-key, in: header, name: 'X Key'}}]\n",
+			wantField: "resources[0].credential_placement.name must be an RFC 9110 token",
+		},
+		{
+			name: "a scheme_parameter outside a scheme",
+			doc: minimal + "resources: [{identifier: r, secret_env: K, " +
+				"credential_placement: {type: keycard-api-key, in: header, name: X-Key, scheme_parameter: key}}]\n",
+			wantField: "resources[0].credential_placement.scheme_parameter is only for in: scheme",
+		},
+		{
+			name: "an unknown placement type",
+			doc: minimal + "resources: [{identifier: r, secret_env: K, " +
+				"credential_placement: {type: bearer, in: header, name: X-Key}}]\n",
+			wantField: "resources[0].credential_placement.type must be keycard-api-key or keycard-password",
+		},
+		{
+			name:      "a Basic username with a colon",
+			doc:       minimal + "resources: [{identifier: r, secret_env: K, username: 'a:b'}]\n",
+			wantField: "resources[0].username must not contain a colon",
+		},
+		{
+			name:      "a placement that is a string",
+			doc:       minimal + "resources: [{identifier: r, secret_env: K, credential_placement: header}]\n",
+			wantField: wrongType,
+		},
+	})
+}
+
+func runParseCases(t *testing.T, cases []parseCase) {
+	t.Helper()
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -492,6 +612,34 @@ func TestLoadSecretsKeepsFileTextOut(t *testing.T) {
 		_, err = zonesetup.LoadSecrets(values, env, read)
 		if !errors.Is(err, zonesetup.ErrMissingSecret) || strings.Contains(err.Error(), "hunter2") {
 			t.Errorf("%s: error = %v, want ErrMissingSecret without the path", name, err)
+		}
+	}
+}
+
+// TestLoadSecretsRefusesLegacyPlacement checks that LoadSecrets refuses a
+// token with a legacy keycard+ placement prefix, because the zone issues it as
+// Bearer with the prefix in it. A password with the same text is accepted.
+func TestLoadSecretsRefusesLegacyPlacement(t *testing.T) {
+	t.Parallel()
+	const token = "keycard+header:X-Api-Key:k3y"
+	env := func(string) (string, bool) { return token, true }
+	for doc, wantErr := range map[string]bool{
+		"resources: [{identifier: r, secret_env: K}]\n":                       true,
+		"resources: [{identifier: r, secret_env: K, " + apiKeyHeader + "}]\n": true,
+		"resources: [{identifier: r, secret_env: K, username: u}]\n":          false,
+	} {
+		values, err := zonesetup.ParseValues(strings.NewReader(minimal + doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = zonesetup.LoadSecrets(values, env, nil)
+		var field *zonesetup.FieldError
+		switch {
+		case !wantErr && err != nil:
+			t.Errorf("%s: error = %v, want none", doc, err)
+		case wantErr && (!errors.As(err, &field) || field.Field != "resources[0]" ||
+			!errors.Is(err, zonesetup.ErrValues) || strings.Contains(err.Error(), "k3y")):
+			t.Errorf("%s: error = %v, want ErrValues on resources[0] without the token", doc, err)
 		}
 	}
 }
