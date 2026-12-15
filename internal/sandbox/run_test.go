@@ -48,9 +48,9 @@ const devTag = "local"
 // pinnedImages returns the images the charts pin.
 func pinnedImages() []string {
 	return []string{
-		"ghcr.io/keycardai/egress-netsetup:v0.2.2@sha256:9aedd628c613a601e9000d623ff6113776ed4e2bf93374f79d08711e4b333d6a",
-		"ghcr.io/keycardai/egress-proxy:v0.2.2@sha256:622c95f17abbca45627cb06cfd6a672e12dc7e138ba83863623a9e5c0865422d",
-		"ghcr.io/keycardai/sandbox-base:v0.2.2@sha256:48829d1953ac8f3d6931ea6078c583236fdcf31a092c33c156731cedfb41666f",
+		"ghcr.io/keycardai/egress-netsetup:v0.3.0@sha256:835a368581bfe2298b52641dba32a52dbae9e4d2cdb87c276ff4779f0aaaf22e",
+		"ghcr.io/keycardai/egress-proxy:v0.3.0@sha256:c6b14ff757c5fe02d08afda6213ebeb8f187d6fc5691375aca457ddf47204766",
+		"ghcr.io/keycardai/sandbox-base:v0.3.0@sha256:988ecb0d3e793062a73f52f1389d7653a731c3cc3c0896fa3e39b2103be4ca8b",
 	}
 }
 
