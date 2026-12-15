@@ -22,7 +22,7 @@ zone fetches `<issuer>/.well-known/openid-configuration` and compares its
   management API can't create users. Add one in the Keycard console, or
   have the person sign in to the zone.
 - Docker able to reach `ghcr.io`. The charts pin the egress-proxy release
-  `v0.2.2` of the three images (`ghcr.io/keycardai/egress-netsetup`,
+  `v0.3.0` of the three images (`ghcr.io/keycardai/egress-netsetup`,
   `ghcr.io/keycardai/egress-proxy` and `ghcr.io/keycardai/sandbox-base`)
   by digest, and the cluster pulls them. They are public, so Docker pulls
   them without `docker login`.
@@ -98,6 +98,13 @@ acts as them. With a personal access token, every user's sandbox acts as
 the token's owner. With an OpenRouter API key, `sandbox check` also has the
 agent fetch the key's details from OpenRouter. That call does not run a
 model.
+
+A resource that sets `echo: true` has a URL that echoes the request, as
+`https://httpbin.org/anything` does. For each one, `sandbox check` fetches
+the URL from the agent without a credential. It passes when the echo holds
+the stored secret where the resource's `username` and
+`credential_placement` say, and does not hold an `Authorization` header
+unless the credential goes there. The check never prints what the URL echoed.
 
 ## More than one agent
 
@@ -185,7 +192,7 @@ keys:
 |---|---|
 | `title` | the name `sandbox init` shows |
 | `inputs` | the questions `sandbox init` asks, in order. Each has an `id` of lowercase letters, digits and dashes, and a `kind`. |
-| `resources` | the zone-setup resources. Each has an `identifier`, a `name`, and a `credential` that names a `secret` or `github` input. `sandbox init` writes each with `prefix: true`. |
+| `resources` | the zone-setup resources. Each has an `identifier`, a `name`, and a `credential` that names a `secret` or `github` input. `sandbox init` writes each with `prefix: true`. A resource whose `credential` names a `secret` input may also set `username` and `credential_placement`, which go to zone-setup as written. `zone-setup.example.yaml` documents them. It may also set `echo: true`, for a URL that echoes the request. `sandbox check` then checks where the credential arrived. |
 | `endpoints` | the sandbox chart's `endpoints`, as `sandbox/values.yaml` documents them |
 | `agent.args` | the agent container's args, which the sandbox-base entrypoint runs |
 | `agent.env` | the agent's environment. `{id}` in a value is the answer to the text input `id`. |

@@ -17,6 +17,8 @@ import (
 
 	yaml "go.yaml.in/yaml/v3"
 	k8syaml "sigs.k8s.io/yaml"
+
+	"github.com/keycardai/agent-sandbox-examples/internal/zonesetup"
 )
 
 const (
@@ -99,6 +101,14 @@ type ScenarioResource struct {
 	// Credential is the id of the secret or github input that gives the
 	// resource its credential.
 	Credential string `yaml:"credential"`
+	// Username and CredentialPlacement go to the zone-setup resource as
+	// written. They need Credential to name a secret input.
+	Username            string                         `yaml:"username"`
+	CredentialPlacement *zonesetup.CredentialPlacement `yaml:"credential_placement"`
+	// Echo says that the resource's URL echoes the request, as
+	// https://httpbin.org/anything does. sandbox check then checks where the
+	// proxy wrote the credential. It needs Credential to name a secret input.
+	Echo bool `yaml:"echo"`
 }
 
 // ScenarioAgent is the agent container.
@@ -319,11 +329,41 @@ func (s *Scenario) check() error {
 		if kind := kinds[resource.Credential]; kind != inputSecret && kind != inputGitHub {
 			return fmt.Errorf("%w: resources[%d].credential must be the id of a secret or github input", ErrScenario, i)
 		}
+		if err = resource.check(i, kinds); err != nil {
+			return err
+		}
 	}
 	if err = s.checkEnv(kinds); err != nil {
 		return err
 	}
 	return s.checkRun()
+}
+
+// check checks the resource's username and credential_placement as
+// zone-setup does, and that echo has a stored secret to compare. kinds holds
+// the kind of each input, by id.
+func (r ScenarioResource) check(i int, kinds map[string]string) error {
+	values := zonesetup.ResourceValues{Username: r.Username, CredentialPlacement: r.CredentialPlacement}
+	if (r.Username != "" || r.CredentialPlacement != nil || r.Echo) && kinds[r.Credential] != inputSecret {
+		return fmt.Errorf("%w: resources[%d]: username, credential_placement and echo need credential to name "+
+			"a secret input", ErrScenario, i)
+	}
+	if key, problem := values.CredentialProblem(); problem != "" {
+		return fmt.Errorf("%w: resources[%d].%s %s", ErrScenario, i, key, problem)
+	}
+	return nil
+}
+
+// placeCredentials sets the username and credential placement of each
+// resource in out that the scenario lists.
+func (s *Scenario) placeCredentials(out []resourceValues) {
+	for i := range out {
+		for _, resource := range s.Resources {
+			if resource.Identifier == out[i].Identifier {
+				out[i].Username, out[i].CredentialPlacement = resource.Username, resource.CredentialPlacement
+			}
+		}
+	}
 }
 
 // checkRun checks the run mode and the keys it needs.

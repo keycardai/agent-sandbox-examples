@@ -3,6 +3,7 @@ package sandbox
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -120,6 +121,9 @@ type proxyRecord struct {
 //     KEYCARD_LOCAL_GITHUB_LOGIN is set, it must be that account.
 //   - OpenRouter returns the API key's details. This check runs only when
 //     the zone-setup values file has an OpenRouter resource.
+//   - Each resource of the demo that sets echo gets the stored secret where
+//     its username and credential_placement say. These checks run only
+//     when setup has run.
 //   - The proxy blocks a destination that no endpoint lists, and logs the reason.
 //   - The pod runs as the ServiceAccount the credential is bound to.
 //   - The cluster enforces the sandbox NetworkPolicy.
@@ -138,6 +142,9 @@ func (l *Local) Check(ctx context.Context, target CheckTarget) error {
 	report(l.checkCredentialed(ctx, target, since))
 	if l.configured(openRouterAPI) {
 		report(l.checkOpenRouter(ctx, target, since))
+	}
+	for _, result := range l.checkEchoes(ctx, target, since) {
+		report(result.passed, result.line)
 	}
 	report(l.checkDenied(ctx, target, since))
 	report(l.checkServiceAccount(ctx, target))
@@ -456,4 +463,185 @@ func (l *Local) lastDeny(
 		}
 	}
 	return proxyRecord{}, false
+}
+
+// checkResult is the outcome of one check and the line it prints.
+type checkResult struct {
+	passed bool
+	line   string
+}
+
+const (
+	// echoName starts each line an echo check prints.
+	echoName      = "credential placement: "
+	inHeader      = "header"
+	authorization = "Authorization"
+	keycardAPIKey = "Keycard-API-Key" //nolint:gosec // G101: a token type, not a credential.
+)
+
+// checkEchoes runs checkEcho for each configured resource of the demo that
+// sets echo.
+func (l *Local) checkEchoes(ctx context.Context, target CheckTarget, since time.Time) []checkResult {
+	if l.config() == nil {
+		return nil
+	}
+	scenario, err := LoadScenario(l.Root, l.demo())
+	if err != nil {
+		return []checkResult{{false, fmt.Sprintf("%sloading the demo failed: %v", echoName, err)}}
+	}
+	echoed := map[string]bool{}
+	for _, resource := range scenario.Resources {
+		if resource.Echo {
+			echoed[resource.Identifier] = true
+		}
+	}
+	if len(echoed) == 0 {
+		return nil
+	}
+	values, err := l.zoneSetupValues(placeholderIssuer, "the echo checks")
+	var secrets *zonesetup.Secrets
+	if err == nil {
+		l.useAccountEnv(&values.ManagementServiceAccount)
+		secrets, err = l.loadSecrets(values)
+	}
+	if err != nil {
+		return []checkResult{{false, fmt.Sprintf("%sreading the stored secrets failed: %v", echoName, err)}}
+	}
+	var results []checkResult
+	for _, resource := range values.Resources {
+		if echoed[resource.Identifier] {
+			results = append(results, l.checkEcho(ctx, target, since, resource, secrets.Resource[resource.Identifier]))
+		}
+	}
+	return results
+}
+
+// checkEcho fetches the resource's URL from the agent without a credential.
+// The URL echoes the request as JSON, with the query parameters in args and
+// the headers in headers, as https://httpbin.org/anything does. The proxy
+// must write secret, the resource's stored secret, at the places arrivals
+// returns. When no arrival is in Authorization, the proxy must also remove
+// Authorization. The check never prints a value the URL echoed, because that
+// value can be the secret.
+func (l *Local) checkEcho(
+	ctx context.Context,
+	target CheckTarget,
+	since time.Time,
+	resource zonesetup.ResourceValues,
+	secret string,
+) checkResult {
+	name := echoName + resource.Identifier
+	status, body, err := l.fetch(ctx, target, "curl", "-sS", "-w", statusMarker+"%{http_code}", resource.Identifier)
+	switch {
+	case errors.Is(err, ErrCheck):
+		// The error quotes what curl printed, which can be the secret.
+		return checkResult{false, name + " failed: curl did not print a status"}
+	case err != nil:
+		return checkResult{false, fmt.Sprintf("%s failed: %v", name, err)}
+	}
+	if status != http.StatusOK {
+		return checkResult{false, fmt.Sprintf("%s returned %d%s", name, status,
+			l.refusal(ctx, target, since, hostOf(resource.Identifier)))}
+	}
+	var echo struct {
+		Args    map[string]any    `json:"args"`
+		Headers map[string]string `json:"headers"`
+	}
+	if json.Unmarshal([]byte(body), &echo) != nil || echo.Headers == nil {
+		return checkResult{false, name + " did not echo the request's headers"}
+	}
+	tokenType, want := arrivals(resource, secret)
+	places, problem := checkArrivals(echo.Args, echo.Headers, want)
+	switch {
+	case problem != "":
+		return checkResult{false, fmt.Sprintf("%s: %s the stored %s", name, problem, tokenType)}
+	case places == "":
+		return checkResult{false, name + ": header Authorization is present, want it removed"}
+	}
+	return checkResult{true, fmt.Sprintf("%s got %s in %s", name, tokenType, places)}
+}
+
+// checkArrivals checks that the echo holds each value of want at its place,
+// and returns the places joined by "and". When a value is missing, it
+// returns that place as the problem. When the echo has an Authorization
+// header and no arrival is in Authorization, it returns two empty strings.
+func checkArrivals(args map[string]any, headers map[string]string, want []arrival) (string, string) {
+	inAuthorization := false
+	places := make([]string, 0, len(want))
+	for _, arrival := range want {
+		place := arrival.in + " " + arrival.name
+		if got, ok := arrival.find(args, headers); !ok || got != arrival.value {
+			return "", place + " does not hold"
+		}
+		inAuthorization = inAuthorization || arrival.in == inHeader && strings.EqualFold(arrival.name, authorization)
+		places = append(places, place)
+	}
+	if _, ok := header(headers, authorization); ok && !inAuthorization {
+		return "", ""
+	}
+	return strings.Join(places, " and "), ""
+}
+
+// arrival is where a credential must reach an echo URL, and the value it
+// must have there.
+type arrival struct {
+	// in is header, query or cookie. A scheme placement arrives in the
+	// Authorization header.
+	in, name, value string
+}
+
+// arrivals returns the token type the zone issues for the resource's stored
+// secret, and where the proxy writes it.
+func arrivals(resource zonesetup.ResourceValues, secret string) (string, []arrival) {
+	placement := resource.CredentialPlacement
+	switch {
+	case placement == nil && resource.Username == "":
+		return "Bearer", []arrival{{inHeader, authorization, "Bearer " + secret}}
+	case placement == nil:
+		pair := base64.StdEncoding.EncodeToString([]byte(resource.Username + ":" + secret))
+		return "Basic", []arrival{{inHeader, authorization, "Basic " + pair}}
+	case placement.Type == zonesetup.PlacementPassword:
+		return "Keycard-Password", []arrival{
+			{placement.Username.In, placement.Username.Name, resource.Username},
+			{placement.Password.In, placement.Password.Name, secret},
+		}
+	case placement.In == "scheme" && placement.SchemeParameter != "":
+		return keycardAPIKey, []arrival{
+			{inHeader, authorization, placement.Name + " " + placement.SchemeParameter + "=" + secret},
+		}
+	case placement.In == "scheme":
+		return keycardAPIKey, []arrival{{inHeader, authorization, placement.Name + " " + secret}}
+	default:
+		return keycardAPIKey, []arrival{{placement.In, placement.Name, secret}}
+	}
+}
+
+// find returns the value the echo holds at the arrival's place. A query
+// parameter sent more than once does not count.
+func (a arrival) find(args map[string]any, headers map[string]string) (string, bool) {
+	switch a.in {
+	case "query":
+		value, ok := args[a.name].(string)
+		return value, ok
+	case "cookie":
+		cookies, _ := header(headers, "Cookie")
+		for pair := range strings.SplitSeq(cookies, ";") {
+			if name, value, ok := strings.Cut(strings.TrimSpace(pair), "="); ok && name == a.name {
+				return value, true
+			}
+		}
+		return "", false
+	default:
+		return header(headers, a.name)
+	}
+}
+
+// header returns the echoed header name, in any case.
+func header(headers map[string]string, name string) (string, bool) {
+	for key, value := range headers {
+		if strings.EqualFold(key, name) {
+			return value, true
+		}
+	}
+	return "", false
 }

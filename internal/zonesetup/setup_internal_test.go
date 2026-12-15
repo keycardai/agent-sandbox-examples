@@ -2,8 +2,10 @@ package zonesetup
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -19,15 +21,18 @@ import (
 )
 
 const (
-	applicationK     = "application-k"
-	bindCall         = "POST /zones/zone-a/application-credentials"
-	listBindingsCall = "GET /zones/zone-a/application-credentials"
-	listStoredCall   = "GET /zones/zone-a/secrets"
-	postResources    = "POST /zones/zone-a/resources"
-	storeCall        = "POST /zones/zone-a/secrets"
-	resourceToken    = "resource-token-secret"
-	adaID            = "user-1"
-	adaIdentifier    = "ada-identifier"
+	exampleAPI           = "https://api.example.com"
+	listResourcesCall    = "GET /zones/zone-a/resources"
+	listDependenciesCall = "GET /zones/zone-a/applications/application-k/dependencies"
+	applicationK         = "application-k"
+	bindCall             = "POST /zones/zone-a/application-credentials"
+	listBindingsCall     = "GET /zones/zone-a/application-credentials"
+	listStoredCall       = "GET /zones/zone-a/secrets"
+	postResources        = "POST /zones/zone-a/resources"
+	storeCall            = "POST /zones/zone-a/secrets"
+	resourceToken        = "resource-token-secret"
+	adaID                = "user-1"
+	adaIdentifier        = "ada-identifier"
 )
 
 type fakeZone struct {
@@ -294,14 +299,34 @@ func TestEnsureResources(t *testing.T) {
 		{Identifier: "https://api.github.com", Name: "GitHub", CredentialProvider: "github"},
 		{Identifier: "https://api.example.com", Name: "Example", SecretEnv: "EXAMPLE_TOKEN"},
 	}
+	password := ResourceValues{
+		Identifier: exampleAPI, Name: "Example", SecretEnv: "EXAMPLE_TOKEN", Username: "client-1",
+		CredentialPlacement: &CredentialPlacement{
+			Type:     PlacementPassword,
+			Username: PlacementEntry{In: "header", Name: "X-Client-Id"},
+			Password: PlacementEntry{In: "query", Name: "client_secret"},
+		},
+	}
+	//nolint:gosec // G101: placements, calls and responses, not credentials.
+	const (
+		placementJSON = `{"type":"keycard-password","username":{"in":"header","name":"X-Client-Id"},` +
+			`"password":{"in":"query","name":"client_secret"}}`
+		patchExample  = "PATCH /zones/zone-a/resources/resource-ex"
+		patchPassword = "PATCH /zones/zone-a/secrets/secret-p"
+		foundExample  = `{"id":"resource-ex","identifier":"https://api.example.com",` +
+			`"credential_provider_id":"provider-vault"`
+		storedToken = `[{"id":"secret-t","entity_id":"resource-ex","type":"token"}]`
+	)
 	cases := []struct {
 		name          string
 		dryRun        bool
 		applicationID string
+		resources     []ResourceValues
 		bodies        map[string]string
 		wantWrites    []string
+		wantSent      map[string]string
 		wantLog       string
-		wantErr       bool
+		wantErr       string
 	}{
 		{
 			name: "a run creates what is missing", applicationID: applicationK,
@@ -312,41 +337,119 @@ func TestEnsureResources(t *testing.T) {
 			},
 			wantLog: "found resource resource-gh for https://api.github.com\n" +
 				"created resource resource-new for https://api.example.com\n" +
-				"stored the EXAMPLE_TOKEN credential for https://api.example.com\n" +
+				"stored the EXAMPLE_TOKEN token for https://api.example.com\n" +
 				"found resource resource-gh as a dependency\n" +
 				"added resource resource-new as a dependency\n",
 		},
 		{
-			name: "a null secret response stops the run before the dependencies", applicationID: applicationK,
-			bodies:     map[string]string{storeCall: "null"},
-			wantWrites: []string{postResources, storeCall},
+			name:          "a null secret response stops the run before the dependencies",
+			applicationID: applicationK,
+			bodies:        map[string]string{storeCall: "null"},
+			wantWrites:    []string{postResources, storeCall},
 			wantLog: "found resource resource-gh for https://api.github.com\n" +
 				"created resource resource-new for https://api.example.com\n",
-			wantErr: true,
+			wantErr: "storing the credential for https://api.example.com: management API: " +
+				"create secret for resource resource-new: the response holds no secret id",
 		},
 		{
-			name: "a listed secret without entity_id is refused before a create", applicationID: applicationK,
-			bodies:     map[string]string{listStoredCall: `[{"id":"secret-x","type":"token"}]`},
-			wantWrites: []string{postResources},
+			name:          "a listed secret without entity_id is refused before a create",
+			applicationID: applicationK,
+			bodies:        map[string]string{listStoredCall: `[{"id":"secret-x","type":"token"}]`},
+			wantWrites:    []string{postResources},
 			wantLog: "found resource resource-gh for https://api.github.com\n" +
 				"created resource resource-new for https://api.example.com\n",
-			wantErr: true,
+			wantErr: "finding the credential for https://api.example.com: management API: " +
+				"a secret listed for resource resource-new has no id or another entity_id",
 		},
 		{
-			name: "a password secret beside the token is refused", applicationID: applicationK,
+			name: "a second run updates the stored password", applicationID: applicationK,
+			resources: []ResourceValues{password},
+			bodies: map[string]string{ //nolint:gosec // G101: responses, not credentials.
+				listResourcesCall:    page(foundExample + `,"credential_placement":` + placementJSON + `}`),
+				listStoredCall:       `[{"id":"secret-p","entity_id":"resource-ex","type":"password"}]`,
+				patchPassword:        `{"id":"secret-p","type":"password"}`,
+				listDependenciesCall: page(`{"id":"resource-ex"}`),
+			},
+			wantWrites: []string{patchPassword},
+			wantSent: map[string]string{ //nolint:gosec // G101: resource-token-secret is the test's fake secret.
+				patchPassword: `{"data":{"type":"password","username":"client-1","password":"resource-token-secret"}}`,
+			},
+			wantLog: "found resource resource-ex for https://api.example.com\n" +
+				"updated the EXAMPLE_TOKEN password for https://api.example.com\n" +
+				"found resource resource-ex as a dependency\n",
+		},
+		{
+			name: "a resource without the placement is patched, and its token replaced", applicationID: applicationK,
+			resources: []ResourceValues{password},
+			bodies: map[string]string{
+				listResourcesCall:    page(foundExample + `,"credential_placement":null}`),
+				patchExample:         `{"id":"resource-ex"}`,
+				listStoredCall:       storedToken,
+				listDependenciesCall: page(`{"id":"resource-ex"}`),
+			},
+			wantWrites: []string{patchExample, "DELETE /zones/zone-a/secrets/secret-t", storeCall},
+			wantSent: map[string]string{
+				patchExample: `{"prefix":false,"credential_provider_id":"provider-vault",` +
+					`"credential_placement":` + placementJSON + `}`,
+				storeCall: `{"name":"EXAMPLE_TOKEN","entity_id":"resource-ex",` +
+					`"data":{"type":"password","username":"client-1","password":"resource-token-secret"}}`,
+			},
+			wantLog: "patched resource resource-ex for https://api.example.com\n" +
+				"replaced the stored token with the EXAMPLE_TOKEN password for https://api.example.com\n" +
+				"found resource resource-ex as a dependency\n",
+		},
+		{
+			// The next run does not find a secret, and creates one.
+			name: "a failed create after the delete says to run again", applicationID: applicationK,
+			resources: []ResourceValues{password},
+			bodies: map[string]string{
+				listResourcesCall: page(foundExample + `,"credential_placement":` + placementJSON + `}`),
+				listStoredCall:    storedToken,
+				storeCall:         `{`,
+			},
+			wantWrites: []string{"DELETE /zones/zone-a/secrets/secret-t", storeCall},
+			wantLog:    "found resource resource-ex for https://api.example.com\n",
+			wantErr: "storing the credential for https://api.example.com: deleted the stored token secret-t " +
+				"but did not create the password; run zone-setup again to store it: management API: " +
+				"create secret for resource resource-ex: the request failed or its response could not be read",
+		},
+		{
+			name:          "a placement zone-setup cannot read is refused before a write",
+			applicationID: applicationK,
+			resources:     []ResourceValues{password},
+			bodies:        map[string]string{listResourcesCall: page(foundExample + `,"credential_placement":"header"}`)},
+			wantErr: "finding the resource https://api.example.com: management API: " +
+				"the resource resource-ex has a credential_placement zone-setup cannot read",
+		},
+		{
+			name: "a dry run does not replace a secret of another type", dryRun: true, applicationID: applicationK,
+			resources: []ResourceValues{password},
+			bodies: map[string]string{
+				listResourcesCall:    page(foundExample + `,"credential_placement":` + placementJSON + `}`),
+				listStoredCall:       storedToken,
+				listDependenciesCall: page(`{"id":"resource-ex"}`),
+			},
+			wantLog: "found resource resource-ex for https://api.example.com\n" +
+				"would replace the stored token with the EXAMPLE_TOKEN password for https://api.example.com\n" +
+				"found resource resource-ex as a dependency\n",
+		},
+		{
+			name:          "a password secret beside the token is refused",
+			applicationID: applicationK,
 			bodies: map[string]string{listStoredCall: `[` +
 				`{"id":"secret-t","entity_id":"resource-new","type":"token"},` +
 				`{"id":"secret-p","entity_id":"resource-new","type":"password"}]`},
 			wantWrites: []string{postResources},
 			wantLog: "found resource resource-gh for https://api.github.com\n" +
 				"created resource resource-new for https://api.example.com\n",
-			wantErr: true,
+			wantErr: "finding the credential for https://api.example.com: management API: " +
+				"2 secrets are stored for resource resource-new",
 		},
 		{
 			name: "a dry run writes nothing", dryRun: true, applicationID: applicationK,
 			wantLog: "found resource resource-gh for https://api.github.com\n" +
 				"would create a resource for https://api.example.com\n" +
-				"would store the EXAMPLE_TOKEN credential for https://api.example.com\n" +
+				"would store the EXAMPLE_TOKEN token for https://api.example.com\n" +
 				"found resource resource-gh as a dependency\n" +
 				"would add the resource for https://api.example.com as a dependency\n",
 		},
@@ -354,7 +457,7 @@ func TestEnsureResources(t *testing.T) {
 			name: "a dry run without the application lists no dependencies", dryRun: true,
 			wantLog: "found resource resource-gh for https://api.github.com\n" +
 				"would create a resource for https://api.example.com\n" +
-				"would store the EXAMPLE_TOKEN credential for https://api.example.com\n" +
+				"would store the EXAMPLE_TOKEN token for https://api.example.com\n" +
 				"would add the resource for https://api.github.com as a dependency\n" +
 				"would add the resource for https://api.example.com as a dependency\n",
 		},
@@ -366,13 +469,19 @@ func TestEnsureResources(t *testing.T) {
 			session := connect(t, fake)
 			var stderr bytes.Buffer
 			opts := &Options{DryRun: tc.dryRun, Log: &stderr}
-			tokens := map[string]string{"https://api.example.com": resourceToken}
-			err := ensureResources(t.Context(), opts, session, tc.applicationID, resources, tokens)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("ensureResources: err = %v, want an error: %t", err, tc.wantErr)
+			tokens := map[string]string{exampleAPI: resourceToken}
+			if tc.resources == nil {
+				tc.resources = resources
+			}
+			err := ensureResources(t.Context(), opts, session, tc.applicationID, tc.resources, tokens)
+			if want := cmp.Or(tc.wantErr, "<nil>"); fmt.Sprint(err) != want {
+				t.Fatalf("ensureResources: err = %v, want %s", err, want)
 			}
 			if !slices.Equal(fake.writes, tc.wantWrites) {
 				t.Errorf("writes = %q, want %q", fake.writes, tc.wantWrites)
+			}
+			for call, want := range tc.wantSent {
+				assertJSON(t, call, fake.sent[call], want)
 			}
 			if got := stderr.String(); got != tc.wantLog || strings.Contains(got, resourceToken) {
 				t.Errorf("stderr = %q, want %q", got, tc.wantLog)
@@ -380,7 +489,7 @@ func TestEnsureResources(t *testing.T) {
 			listedDependencies := slices.ContainsFunc(fake.reads, func(call string) bool {
 				return strings.HasSuffix(call, "/dependencies")
 			})
-			if want := tc.applicationID != "" && !tc.wantErr; listedDependencies != want {
+			if want := tc.applicationID != "" && tc.wantErr == ""; listedDependencies != want {
 				t.Errorf("listed dependencies = %t, want %t", listedDependencies, want)
 			}
 		})
@@ -722,5 +831,15 @@ func assertApply(t *testing.T, fake *fakeZone, want applyBody) {
 	}
 	if ifMatch := fake.ifMatch[calls[0]]; ifMatch != latestETag {
 		t.Errorf("apply If-Match = %q, want %q", ifMatch, latestETag)
+	}
+}
+
+// assertJSON checks that the body sent in call is the JSON want.
+func assertJSON(t *testing.T, call, got, want string) {
+	t.Helper()
+	var gotValue, wantValue any
+	if json.Unmarshal([]byte(got), &gotValue) != nil || json.Unmarshal([]byte(want), &wantValue) != nil ||
+		!reflect.DeepEqual(gotValue, wantValue) {
+		t.Errorf("%s sent %s, want %s", call, got, want)
 	}
 }

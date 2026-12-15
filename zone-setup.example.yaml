@@ -54,8 +54,28 @@ users:
 # Set exactly one of credential_provider, secret_env and secret_file per
 # resource:
 #   credential_provider  the identifier of an existing provider in the zone
-#   secret_env           the environment variable holding a static token
-#   secret_file          the absolute path of a file holding a static token
+#   secret_env           the environment variable holding a static secret
+#   secret_file          the absolute path of a file holding a static secret
+#
+# A static secret is a token, or a password when the resource sets username.
+# The zone issues a token as Bearer and a password as Basic. When the API
+# takes the secret another way, set credential_placement. It has the keys of
+# the management API's credential_placement:
+#
+#   type: keycard-api-key     the token, issued as Keycard-API-Key
+#   in: header                header, query, cookie or scheme
+#   name: X-Api-Key           the header, parameter or cookie, or the scheme
+#   scheme_parameter: key     only with in: scheme. Optional.
+#
+#   type: keycard-password    the username and password, issued as
+#                             Keycard-Password. It needs username.
+#   username: {in: header, name: X-Client-Id}    in is header or query
+#   password: {in: query, name: client_secret}
+#
+# NEVER store a token with a keycard+header:, keycard+query: or
+# keycard+authorization: prefix. The zone sends such a token as Bearer, prefix
+# included. zone-setup refuses it. Store the bare token and set
+# credential_placement.
 resources:
   - identifier: https://api.github.com
     name: GitHub
@@ -69,3 +89,11 @@ resources:
     name: OpenRouter
     prefix: true
     secret_env: OPENROUTER_API_KEY
+  - identifier: https://api.example.com
+    name: Example
+    prefix: true
+    secret_env: EXAMPLE_API_KEY
+    credential_placement:
+      type: keycard-api-key
+      in: header
+      name: X-Api-Key
