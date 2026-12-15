@@ -22,7 +22,8 @@ userEmail: ""
 # system:serviceaccount:<namespace>:<userID>.
 serviceAccount: ""
 # The id of the workload-identity credential. The proxy sends it as
-# client_id in the token exchange.
+# client_id in the token exchange. The zone accepts it only for a version 2
+# token credential, which zone-setup creates.
 clientID: ""
 
 policy:

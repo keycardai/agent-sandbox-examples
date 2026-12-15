@@ -35,6 +35,7 @@ const (
 	listPath      = "/zones"
 	getAPath      = "/zones/zone-a"
 	providersA    = "/zones/zone-a/providers"
+	credentialsA  = "/zones/zone-a/application-credentials" //nolint:gosec // G101: an API path, not a secret.
 	emptyPageToA  = `{"items":[],"pagination":{"after_cursor":"A"}}`
 	zoneA         = "zone-a"
 	zoneB         = "zone-b"
@@ -339,6 +340,9 @@ func (u fakeUser) toJSON() map[string]any {
 
 type fakeCredential struct {
 	id, applicationID, typ, providerID, subject string
+	// version is left out of the JSON when it is 0, as the zone leaves out a
+	// version 1 credential's version.
+	version int
 }
 
 func (c fakeCredential) key() string { return c.id }
@@ -347,6 +351,9 @@ func (c fakeCredential) toJSON() map[string]any {
 	credential := map[string]any{"id": c.id, "application_id": c.applicationID, typeKey: c.typ}
 	if c.typ == tokenType {
 		credential["provider_id"], credential["subject"] = c.providerID, c.subject
+	}
+	if c.version != 0 {
+		credential["version"] = c.version
 	}
 	return credential
 }
@@ -374,7 +381,9 @@ func (f *fakeAPI) serveUserAccess(mux *http.ServeMux) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.posts = append(f.posts, readBody(w, r))
-		writeJSON(w, fakeCredential{id: "credential-new-" + strconv.Itoa(len(f.posts)), typ: tokenType}.toJSON())
+		writeJSON(w, fakeCredential{
+			id: "credential-new-" + strconv.Itoa(len(f.posts)), typ: tokenType, version: zonesetup.TokenCredentialVersion,
+		}.toJSON())
 	}))
 }
 
@@ -1089,28 +1098,38 @@ func TestUserAccess(t *testing.T) {
 		users       []fakeUser
 		credentials []fakeCredential
 		handlers    map[string]http.HandlerFunc
-		wantID      string
+		want        zonesetup.TokenCredential
 		wantErr     error
 		wantPost    string
 	}{
 		{
 			name: "found is not written", users: []fakeUser{bob, ada},
 			credentials: []fakeCredential{
-				{"credential-1", appK, tokenType, providerK, "system:serviceaccount:agents:user-2"},
-				{"credential-2", appK, "password", "", ""},
-				{existingK, appK, tokenType, providerK, subject},
+				{"credential-1", appK, tokenType, providerK, "system:serviceaccount:agents:user-2", 0},
+				{"credential-2", appK, "password", "", "", 0},
+				{existingK, appK, tokenType, providerK, subject, 2},
 			},
-			wantID: existingK,
+			want: zonesetup.TokenCredential{ID: existingK, Version: 2},
+		},
+		{
+			name: "a credential without a version is version 1", users: []fakeUser{ada},
+			credentials: []fakeCredential{{existingK, appK, tokenType, providerK, subject, 0}},
+			want:        zonesetup.TokenCredential{ID: existingK, Version: 1},
+		},
+		{
+			name: "an unknown version is refused", users: []fakeUser{ada},
+			credentials: []fakeCredential{{existingK, appK, tokenType, providerK, subject, 3}},
+			wantErr:     zonesetup.ErrAPI,
 		},
 		{
 			name: "a missing credential is created beside a bare-star one", users: []fakeUser{ada},
 			credentials: []fakeCredential{
-				{"credential-1", appK, tokenType, "provider-other", subject},
-				{"credential-star", appK, tokenType, providerK, "*"},
+				{"credential-1", appK, tokenType, "provider-other", subject, 0},
+				{"credential-star", appK, tokenType, providerK, "*", 0},
 			},
-			wantID: "credential-new-1",
+			want: zonesetup.TokenCredential{ID: "credential-new-1", Version: 2},
 			wantPost: `{"application_id":"application-k","provider_id":"provider-k","type":"token",` +
-				`"subject":"system:serviceaccount:agents:user-1"}`,
+				`"subject":"system:serviceaccount:agents:user-1","version":2}`,
 		},
 		{name: "a missing user is refused", users: []fakeUser{bob}, wantErr: zonesetup.ErrUserNotFound},
 		{
@@ -1129,30 +1148,45 @@ func TestUserAccess(t *testing.T) {
 		{
 			name: "a wildcard credential for the provider is refused", users: []fakeUser{ada},
 			credentials: []fakeCredential{
-				{existingK, appK, tokenType, providerK, subject},
-				{"credential-any", appK, tokenType, providerK, "system:serviceaccount:agents:*"},
+				{existingK, appK, tokenType, providerK, subject, 0},
+				{"credential-any", appK, tokenType, providerK, "system:serviceaccount:agents:*", 0},
 			},
 			wantErr: zonesetup.ErrCredentialWildcard,
 		},
 		{
 			name: "two credentials for the subject are refused", users: []fakeUser{ada},
 			credentials: []fakeCredential{
-				{existingK, appK, tokenType, providerK, subject},
-				{"credential-j", appK, tokenType, providerK, subject},
+				{existingK, appK, tokenType, providerK, subject, 0},
+				{"credential-j", appK, tokenType, providerK, subject, 0},
 			},
 			wantErr: zonesetup.ErrAPI,
 		},
 		{
 			name: "a credential of another application is refused", users: []fakeUser{ada},
-			handlers: map[string]http.HandlerFunc{"/zones/zone-a/application-credentials": rawBody(`{"items":[` +
+			handlers: map[string]http.HandlerFunc{credentialsA: rawBody(`{"items":[` +
 				`{"id":"credential-x","application_id":"application-other","type":"token",` +
 				`"provider_id":"provider-k","subject":"system:serviceaccount:agents:user-1"}],` +
 				`"pagination":{"after_cursor":""}}`)},
 			wantErr: zonesetup.ErrAPI,
 		},
 		{
+			// Without this check, every run against a zone that drops the
+			// version replaces the credential.
+			name: "a created credential that is not version 2 is refused", users: []fakeUser{ada},
+			handlers: map[string]http.HandlerFunc{credentialsA: func(
+				w http.ResponseWriter, r *http.Request,
+			) {
+				if r.Method == http.MethodGet {
+					rawBody(`{"items":[],"pagination":{"after_cursor":""}}`)(w, r)
+					return
+				}
+				rawBody(`{"id":"credential-v1","type":"token"}`)(w, r)
+			}},
+			wantErr: zonesetup.ErrAPI,
+		},
+		{
 			name: "a create response without an id is refused", users: []fakeUser{ada},
-			handlers: map[string]http.HandlerFunc{"/zones/zone-a/application-credentials": func(
+			handlers: map[string]http.HandlerFunc{credentialsA: func(
 				w http.ResponseWriter, r *http.Request,
 			) {
 				if r.Method == http.MethodGet {
@@ -1172,20 +1206,23 @@ func TestUserAccess(t *testing.T) {
 				handlers: tc.handlers,
 			}
 			session := connectZoneA(t, fake)
-			var credentialID string
+			var found zonesetup.TokenCredential
 			user, err := session.FindUser(t.Context(), email)
 			if err == nil {
 				subject := zonesetup.ServiceAccountSubject("agents", user.ID)
-				credentialID, err = session.FindTokenCredential(t.Context(), appK, providerK, subject)
-				if err == nil && credentialID == "" {
-					credentialID, err = session.CreateTokenCredential(t.Context(), appK, providerK, subject)
+				found, err = session.FindTokenCredential(t.Context(), appK, providerK, subject)
+				if err == nil && found.ID == "" {
+					found.ID, err = session.CreateTokenCredential(t.Context(), appK, providerK, subject)
+					if err == nil {
+						found.Version = zonesetup.TokenCredentialVersion
+					}
 				}
 			}
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tc.wantErr)
 			}
-			if credentialID != tc.wantID {
-				t.Errorf("id = %q, want %q", credentialID, tc.wantID)
+			if found != tc.want {
+				t.Errorf("credential = %+v, want %+v", found, tc.want)
 			}
 			assertBodies(t, "POST", fake.posts, tc.wantPost)
 		})

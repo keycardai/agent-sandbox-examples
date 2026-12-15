@@ -71,7 +71,7 @@ func (f *fakeZone) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"ada@example.com": `{"id":"user-1","email":"ada@example.com","identifier":"ada-identifier"}`,
 		}[query.Get("filter[email]")]),
 		listBindingsCall:   page(""),
-		bindCall:           `{"id":"credential-new","type":"token"}`,
+		bindCall:           `{"id":"credential-new","type":"token","version":2}`,
 		listPoliciesCall:   page(""),
 		listSetsCall:       page(""),
 		listActiveSetsCall: page(""),
@@ -182,23 +182,57 @@ func TestEnsureUserAccess(t *testing.T) {
 		UserEmail: email, UserID: adaID, ServiceAccount: subject, Namespace: namespace,
 		UserIdentifier: adaIdentifier,
 	}}
+	access := func(clientID string) []UserAccess {
+		return []UserAccess{{
+			UserEmail: email, UserID: adaID, ServiceAccount: subject,
+			ClientID: clientID, Namespace: namespace, UserIdentifier: adaIdentifier,
+		}}
+	}
+	// stored lists one token credential for the subject, with the version
+	// field the zone sends, or none when version is "".
+	stored := func(version string) map[string]string {
+		credential := `{"id":"credential-old","application_id":"application-k","type":"token",` +
+			`"provider_id":"provider-k","subject":"` + subject + `"`
+		if version != "" {
+			credential += `,"version":` + version
+		}
+		return map[string]string{listBindingsCall: page(credential + "}")}
+	}
+	const (
+		found     = "found user user-1 for ada@example.com\n"
+		deleteOld = "DELETE /zones/zone-a/application-credentials/credential-old"
+		created   = "created token credential credential-new for " + subject + "\n"
+		sentNew   = `{"application_id":"application-k","provider_id":"provider-k","type":"token",` +
+			`"subject":"` + subject + `","version":2}`
+	)
 	cases := []struct {
 		name          string
 		dryRun        bool
 		applicationID string
+		bodies        map[string]string
 		wantAccess    []UserAccess
 		wantWrites    []string
 		wantLog       string
 	}{
 		{
-			name: "a run creates the missing credential", applicationID: applicationK,
-			wantAccess: []UserAccess{{
-				UserEmail: email, UserID: adaID, ServiceAccount: subject,
-				ClientID: "credential-new", Namespace: namespace, UserIdentifier: adaIdentifier,
-			}},
-			wantWrites: []string{bindCall},
-			wantLog: "found user user-1 for ada@example.com\n" +
-				"created token credential credential-new for " + subject + "\n",
+			name: "a run creates a version 2 credential", applicationID: applicationK,
+			wantAccess: access("credential-new"), wantWrites: []string{bindCall}, wantLog: found + created,
+		},
+		{
+			name: "a version 2 credential is kept", applicationID: applicationK, bodies: stored("2"),
+			wantAccess: access("credential-old"),
+			wantLog:    found + "found token credential credential-old for " + subject + "\n",
+		},
+		{
+			name: "a version 1 credential is replaced", applicationID: applicationK, bodies: stored(""),
+			wantAccess: access("credential-new"), wantWrites: []string{deleteOld, bindCall},
+			wantLog: found + "deleted version 1 token credential credential-old for " + subject + "\n" + created,
+		},
+		{
+			name: "a dry run names the version 1 credential it would replace", dryRun: true,
+			applicationID: applicationK, bodies: stored("1"), wantAccess: pending,
+			wantLog: found + "would replace version 1 token credential credential-old for " + subject +
+				" with a version 2 one\n",
 		},
 		{
 			name: "a dry run writes nothing", dryRun: true, applicationID: applicationK, wantAccess: pending,
@@ -212,19 +246,22 @@ func TestEnsureUserAccess(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			fake := &fakeZone{}
+			fake := &fakeZone{bodies: tc.bodies}
 			session := connect(t, fake)
 			var stderr bytes.Buffer
 			opts := &Options{DryRun: tc.dryRun, Log: &stderr}
-			access, err := ensureUserAccess(t.Context(), opts, session, tc.applicationID, "provider-k", values)
+			got, err := ensureUserAccess(t.Context(), opts, session, tc.applicationID, "provider-k", values)
 			if err != nil {
 				t.Fatalf("ensureUserAccess: %v", err)
 			}
-			if !slices.Equal(access, tc.wantAccess) {
-				t.Errorf("access = %+v, want %+v", access, tc.wantAccess)
+			if !slices.Equal(got, tc.wantAccess) {
+				t.Errorf("access = %+v, want %+v", got, tc.wantAccess)
 			}
 			if !slices.Equal(fake.writes, tc.wantWrites) {
 				t.Errorf("writes = %q, want %q", fake.writes, tc.wantWrites)
+			}
+			if slices.Contains(tc.wantWrites, bindCall) && fake.sent[bindCall] != sentNew {
+				t.Errorf("created %s, want %s", fake.sent[bindCall], sentNew)
 			}
 			if got := stderr.String(); got != tc.wantLog {
 				t.Errorf("stderr = %q, want %q", got, tc.wantLog)
