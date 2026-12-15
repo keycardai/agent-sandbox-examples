@@ -568,3 +568,48 @@ func TestSessionReload(t *testing.T) {
 	}
 	readers.Wait()
 }
+
+// TestProblemsReadTheDemosCredentials checks that the zone-setup values take
+// a resource's username from the demo. The keychain holds a token with a
+// keycard+ placement prefix, which zone-setup refuses. With the demo's
+// username, the same text is a password, which it accepts.
+func TestProblemsReadTheDemosCredentials(t *testing.T) {
+	const clientID, apiKeyName = "sa-1", "api-key"
+	t.Parallel()
+	const resource = "{identifier: https://api.example.com, name: Example, credential: api-key}"
+	for _, tc := range []struct {
+		name, resource, want string
+	}{
+		{name: "a token", resource: resource, want: "resources[0]: the token starts with a keycard+ placement prefix"},
+		{name: "a password", resource: strings.Replace(resource, "}", ", username: client-1}", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			local, _ := newLocal(t, nil, "")
+			addScenario(t, local.Root, agentName, strings.Replace(agentScenario, resource, tc.resource, 1), false)
+			keychain := newTestKeychain()
+			keychain.secrets[managementName] = goodSecret
+			keychain.secrets[apiKeyName] = "keycard+header:X-Key:k3y"
+			local.Store = sandbox.NewStore(sandbox.NoConfig, &sandbox.Config{
+				Account: sandbox.ConfigAccount{APIURL: "https://127.0.0.1", ClientID: clientID, Secret: managementName},
+				Zone:    sandbox.ConfigZone{ID: zoneID, URL: zoneURL},
+				Agents:  sandbox.ConfigAgents{Default: email},
+				Demo: sandbox.ConfigDemo{
+					Name: agentName, Answers: map[string]string{"repo": agentRepo},
+					Credentials: []sandbox.ConfigCredential{
+						{Identifier: "https://api.example.com", Name: "Example", Secret: apiKeyName},
+					},
+				},
+				Cluster: sandbox.ConfigCluster{Name: cluster, Issuer: testIssuer},
+			}, keychain)
+			local.UseConfig()
+			problems := local.NewSession("127.0.0.1:8480", time.Second).Problems()
+			switch {
+			case tc.want == "" && len(problems) != 0:
+				t.Errorf("problems = %v, want none", problems)
+			case tc.want != "" && (len(problems) != 1 || !strings.Contains(problems[0].Error(), tc.want)):
+				t.Errorf("problems = %v, want one that says %q", problems, tc.want)
+			}
+		})
+	}
+}

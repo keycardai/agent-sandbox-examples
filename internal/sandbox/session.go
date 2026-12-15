@@ -426,17 +426,21 @@ func (s *Session) Problems() []error {
 	}
 	var problems []error
 	var users []zonesetup.UserValues
-	values, err := local.zoneSetupValues(placeholderIssuer, "the check before the bring-up")
-	if err != nil {
-		problems = append(problems, err)
+	values, valuesErr := local.zoneSetupValues(placeholderIssuer, "the check before the bring-up")
+	if valuesErr != nil {
+		problems = append(problems, valuesErr)
 	} else {
 		users = values.Users
 		local.useAccountEnv(&values.ManagementServiceAccount)
-		if _, err = local.loadSecrets(values); err != nil {
+		if _, err := local.loadSecrets(values); err != nil {
 			problems = append(problems, err)
 		}
 	}
-	problems = append(problems, local.agentProblems(users)...)
+	// The values read the demo too, so a demo that does not load is
+	// reported once.
+	if !errors.Is(valuesErr, ErrScenario) {
+		problems = append(problems, local.agentProblems(users)...)
+	}
 	if local.Settings[KeyZoneURL] == "" || local.Settings[KeyUserEmail] == "" {
 		problems = append(problems, fmt.Errorf("%w: %w", ErrSettings, errNoZoneOrUser))
 	}
