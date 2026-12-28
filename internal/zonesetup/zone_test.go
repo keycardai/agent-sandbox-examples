@@ -340,8 +340,8 @@ func (u fakeUser) toJSON() map[string]any {
 
 type fakeCredential struct {
 	id, applicationID, typ, providerID, subject string
-	// version is left out of the JSON when it is 0, as the zone leaves out a
-	// version 1 credential's version.
+	// version is left out of the JSON when it is 0. The zone sends 1 or 2
+	// for a token credential, and no version for other types.
 	version int
 }
 
@@ -1133,7 +1133,7 @@ func TestUserAccess(t *testing.T) {
 		{
 			name: "found is not written", users: []fakeUser{bob, ada},
 			credentials: []fakeCredential{
-				{"credential-1", appK, tokenType, providerK, "system:serviceaccount:agents:user-2", 0},
+				{"credential-1", appK, tokenType, providerK, "system:serviceaccount:agents:user-2", 1},
 				{"credential-2", appK, "password", "", "", 0},
 				{existingK, appK, tokenType, providerK, subject, 2},
 			},
@@ -1152,8 +1152,8 @@ func TestUserAccess(t *testing.T) {
 		{
 			name: "a missing credential is created beside a bare-star one", users: []fakeUser{ada},
 			credentials: []fakeCredential{
-				{"credential-1", appK, tokenType, "provider-other", subject, 0},
-				{"credential-star", appK, tokenType, providerK, "*", 0},
+				{"credential-1", appK, tokenType, "provider-other", subject, 1},
+				{"credential-star", appK, tokenType, providerK, "*", 1},
 			},
 			want: zonesetup.TokenCredential{ID: "credential-new-1", Version: 2},
 			wantPost: `{"application_id":"application-k","provider_id":"provider-k","type":"token",` +
@@ -1176,16 +1176,16 @@ func TestUserAccess(t *testing.T) {
 		{
 			name: "a wildcard credential for the provider is refused", users: []fakeUser{ada},
 			credentials: []fakeCredential{
-				{existingK, appK, tokenType, providerK, subject, 0},
-				{"credential-any", appK, tokenType, providerK, "system:serviceaccount:agents:*", 0},
+				{existingK, appK, tokenType, providerK, subject, 1},
+				{"credential-any", appK, tokenType, providerK, "system:serviceaccount:agents:*", 1},
 			},
 			wantErr: zonesetup.ErrCredentialWildcard,
 		},
 		{
 			name: "two credentials for the subject are refused", users: []fakeUser{ada},
 			credentials: []fakeCredential{
-				{existingK, appK, tokenType, providerK, subject, 0},
-				{"credential-j", appK, tokenType, providerK, subject, 0},
+				{existingK, appK, tokenType, providerK, subject, 1},
+				{"credential-j", appK, tokenType, providerK, subject, 1},
 			},
 			wantErr: zonesetup.ErrAPI,
 		},
@@ -1198,8 +1198,7 @@ func TestUserAccess(t *testing.T) {
 			wantErr: zonesetup.ErrAPI,
 		},
 		{
-			// Without this check, every run against a zone that drops the
-			// version replaces the credential.
+			// The run must not send a version 1 credential's ID as client_id.
 			name: "a created credential that is not version 2 is refused", users: []fakeUser{ada},
 			handlers: map[string]http.HandlerFunc{credentialsA: func(
 				w http.ResponseWriter, r *http.Request,
@@ -1208,7 +1207,7 @@ func TestUserAccess(t *testing.T) {
 					rawBody(`{"items":[],"pagination":{"after_cursor":""}}`)(w, r)
 					return
 				}
-				rawBody(`{"id":"credential-v1","type":"token"}`)(w, r)
+				rawBody(`{"id":"credential-v1","type":"token","version":1}`)(w, r)
 			}},
 			wantErr: zonesetup.ErrAPI,
 		},

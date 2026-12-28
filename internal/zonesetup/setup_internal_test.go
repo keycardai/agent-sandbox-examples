@@ -193,15 +193,12 @@ func TestEnsureUserAccess(t *testing.T) {
 			ClientID: clientID, Namespace: namespace, UserIdentifier: adaIdentifier,
 		}}
 	}
-	// stored lists one token credential for the subject, with the version
-	// field the zone sends, or none when version is "".
+	// stored lists the subject's token credential with the given version.
 	stored := func(version string) map[string]string {
-		credential := `{"id":"credential-old","application_id":"application-k","type":"token",` +
-			`"provider_id":"provider-k","subject":"` + subject + `"`
-		if version != "" {
-			credential += `,"version":` + version
-		}
-		return map[string]string{listBindingsCall: page(credential + "}")}
+		return map[string]string{listBindingsCall: page(
+			`{"id":"credential-old","application_id":"application-k","type":"token",` +
+				`"provider_id":"provider-k","subject":"` + subject + `","version":` + version + `}`,
+		)}
 	}
 	const (
 		found     = "found user user-1 for ada@example.com\n"
@@ -229,7 +226,7 @@ func TestEnsureUserAccess(t *testing.T) {
 			wantLog:    found + "found token credential credential-old for " + subject + "\n",
 		},
 		{
-			name: "a version 1 credential is replaced", applicationID: applicationK, bodies: stored(""),
+			name: "a version 1 credential is replaced", applicationID: applicationK, bodies: stored("1"),
 			wantAccess: access("credential-new"), wantWrites: []string{deleteOld, bindCall},
 			wantLog: found + "deleted version 1 token credential credential-old for " + subject + "\n" + created,
 		},
