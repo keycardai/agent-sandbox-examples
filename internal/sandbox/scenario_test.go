@@ -157,6 +157,19 @@ func TestLoadScenario(t *testing.T) {
 			wantText: "run.command is required in shell mode and not allowed in other modes",
 		},
 		{
+			name: "placement on a github input",
+			body: "title: T\ninputs: [{id: gh, kind: github}]\nresources: [{identifier: https://a.example.com, " +
+				"credential: gh, credential_placement: {type: keycard-api-key, in: header, name: X-Key}}]\n" +
+				"run: {mode: checks}\n",
+			wantText: "resources[0]: username, credential_placement and echo need credential to name a secret input",
+		},
+		{
+			name: "placement zone-setup refuses",
+			body: head + "resources: [{identifier: https://a.example.com, credential: key, " +
+				"credential_placement: {type: keycard-api-key, in: body, name: X-Key}}]\nrun: {mode: checks}\n",
+			wantText: "resources[0].credential_placement.in must be header, query, cookie or scheme",
+		},
+		{
 			name:     "default on a secret",
 			body:     "title: T\ninputs: [{id: key, kind: secret, prompt: Key, default: x}]\nrun: {mode: checks}\n",
 			wantText: "inputs[0].default is only for a text input",

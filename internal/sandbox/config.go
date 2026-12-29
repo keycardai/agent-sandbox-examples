@@ -230,7 +230,13 @@ func (l *Local) zoneSetupValues(issuerURL, source string) (*zonesetup.Values, er
 		return nil, fmt.Errorf("%w: %s is %s, but the settings set the zone up at %s. Unset it, or run %s "+
 			"to change the zone", ErrSettings, KeyZoneURL, url, config.Zone.URL, l.Command("init"))
 	}
-	raw, err := yaml.Marshal(config.valuesFile(l.demo()))
+	file := config.valuesFile(l.demo())
+	scenario, err := LoadScenario(l.Root, l.demo())
+	if err != nil {
+		return nil, err
+	}
+	scenario.placeCredentials(file.Resources)
+	raw, err := yaml.Marshal(file)
 	if err != nil {
 		return nil, fmt.Errorf("encoding the zone-setup values: %w", err)
 	}

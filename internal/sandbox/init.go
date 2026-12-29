@@ -113,11 +113,13 @@ type valuesFile struct {
 }
 
 type resourceValues struct {
-	Identifier         string `yaml:"identifier"`
-	Name               string `yaml:"name"`
-	Prefix             bool   `yaml:"prefix"`
-	CredentialProvider string `yaml:"credential_provider,omitempty"`
-	SecretEnv          string `yaml:"secret_env,omitempty"`
+	Identifier          string                         `yaml:"identifier"`
+	Name                string                         `yaml:"name"`
+	Prefix              bool                           `yaml:"prefix"`
+	CredentialProvider  string                         `yaml:"credential_provider,omitempty"`
+	SecretEnv           string                         `yaml:"secret_env,omitempty"`
+	Username            string                         `yaml:"username,omitempty"`
+	CredentialPlacement *zonesetup.CredentialPlacement `yaml:"credential_placement,omitempty"`
 }
 
 // Init asks the operator for the settings and the scenario's inputs, and

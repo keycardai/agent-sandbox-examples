@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 
 	yamlv3 "go.yaml.in/yaml/v3"
@@ -91,13 +92,19 @@ const (
 	DefaultPolicySetName = "Kubernetes Sandbox"
 	// maxNamespaceLength is the length limit of a DNS-1123 label.
 	maxNamespaceLength = 63
+	usernameKey        = "username"
+	//nolint:gosec // G101: an error message about an RFC 9110 token, not a credential.
+	notAToken = "must be an RFC 9110 token of 1 to 255 characters"
 )
 
 var (
 	envNameRE   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	namespaceRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 	plainKeyRE  = regexp.MustCompile(`^[A-Za-z0-9_.\[\]-]*$`)
-	repeatedRE  = regexp.MustCompile(
+	// placementNameRE matches an RFC 9110 token (section 5.6.2). The
+	// management API requires a placement name to be one.
+	placementNameRE = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,255}$")
+	repeatedRE      = regexp.MustCompile(
 		`(?s)^line \d+: (?:mapping key .* already defined at line \d+|field .* already set in (?:map|type) \S+)$`,
 	)
 	typeLineRE  = regexp.MustCompile(`^line (\d+): `)
@@ -149,7 +156,8 @@ type UserValues struct {
 }
 
 // ResourceValues is one destination. Exactly one of CredentialProvider,
-// SecretEnv and SecretFile is set.
+// SecretEnv and SecretFile is set. Username and CredentialPlacement need
+// SecretEnv or SecretFile.
 type ResourceValues struct {
 	// Identifier must equal the canonical url the proxy sends as the
 	// exchange's `resource` parameter. The zone matches it exactly.
@@ -166,6 +174,44 @@ type ResourceValues struct {
 	// SecretFile names a file holding a static token for this resource.
 	// LoadSecrets trims the whitespace around the token.
 	SecretFile string `yaml:"secret_file,omitempty"`
+	// With Username, the stored secret is a password for Username. Without
+	// it, the stored secret is a token.
+	Username string `yaml:"username,omitempty"`
+	// CredentialPlacement says where the resource's API takes the stored
+	// secret, when the API does not take it as Bearer or Basic.
+	CredentialPlacement *CredentialPlacement `yaml:"credential_placement,omitempty"`
+}
+
+// The credential placement types of the management API.
+const (
+	// PlacementAPIKey issues a token secret as Keycard-API-Key.
+	PlacementAPIKey = "keycard-api-key"
+	// PlacementPassword issues a password secret as Keycard-Password.
+	PlacementPassword = "keycard-password"
+)
+
+// CredentialPlacement is a resource's credential_placement in the management
+// API, with the same keys. A PlacementAPIKey placement sets In, Name and
+// optionally SchemeParameter. A PlacementPassword placement sets Username and
+// Password.
+type CredentialPlacement struct {
+	Type string `json:"type" yaml:"type"`
+	// In is header, query, cookie or scheme. With scheme, the key goes in
+	// Authorization under the scheme Name.
+	In   string `json:"in,omitempty"   yaml:"in,omitempty"`
+	Name string `json:"name,omitempty" yaml:"name,omitempty"`
+	// SchemeParameter is only for In scheme: the key goes out as
+	// `Authorization: <Name> <SchemeParameter>=<key>`.
+	SchemeParameter string         `json:"scheme_parameter,omitempty" yaml:"scheme_parameter,omitempty"`
+	Username        PlacementEntry `json:"username,omitzero"          yaml:"username,omitempty"`
+	Password        PlacementEntry `json:"password,omitzero"          yaml:"password,omitempty"`
+}
+
+// PlacementEntry is where one value of a username and password goes. In is
+// header or query.
+type PlacementEntry struct {
+	In   string `json:"in"   yaml:"in"`
+	Name string `json:"name" yaml:"name"`
 }
 
 // Static reports whether the resource uses a static token stored in the
@@ -295,6 +341,8 @@ func checkKinds(node *yamlv3.Node, typ reflect.Type) error {
 		return nil
 	}
 	switch {
+	case typ.Kind() == reflect.Pointer:
+		return checkKinds(node, typ.Elem())
 	case typ.Kind() == reflect.Struct:
 		return checkMapping(node, typ)
 	case typ.Kind() == reflect.Slice:
@@ -509,6 +557,9 @@ func (v *Values) checkResources() error {
 		if err := checkSource(i, resource); err != nil {
 			return err
 		}
+		if err := checkCredential(i, *resource); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -532,6 +583,95 @@ func checkSource(i int, resource *ResourceValues) error {
 		return onField(field, fmt.Errorf("%w: %s is not an environment variable name", ErrValues, field))
 	}
 	return checkSecretFile(fmt.Sprintf("resources[%d].secret_file", i), resource.SecretFile)
+}
+
+// checkCredential checks resources[i]'s username and credential_placement.
+func checkCredential(i int, resource ResourceValues) error {
+	if (resource.Username != "" || resource.CredentialPlacement != nil) && !resource.Static() {
+		return onField(fmt.Sprintf("resources[%d]", i), fmt.Errorf(
+			"%w: resources[%d]: username and credential_placement need secret_env or secret_file", ErrValues, i,
+		))
+	}
+	if key, problem := resource.CredentialProblem(); problem != "" {
+		field := fmt.Sprintf("resources[%d].%s", i, key)
+		return onField(field, fmt.Errorf("%w: %s %s", ErrValues, field, problem))
+	}
+	return nil
+}
+
+// CredentialProblem checks Username and CredentialPlacement against the
+// token types the zone can issue for a stored secret:
+//
+//	token, no placement               Bearer
+//	token, PlacementAPIKey            Keycard-API-Key
+//	password, no placement            Basic
+//	password, PlacementPassword       Keycard-Password
+//
+// The zone refuses every other pairing at token exchange. CredentialProblem
+// returns the key at fault and what is wrong with it, or two empty strings.
+// The management API also refuses header names a client or proxy sets
+// itself, such as Host or Proxy-Authorization. CredentialProblem does not
+// check those.
+func (r ResourceValues) CredentialProblem() (string, string) {
+	placement := r.CredentialPlacement
+	if placement == nil {
+		if strings.Contains(r.Username, ":") {
+			return usernameKey, "must not contain a colon, because Basic separates the password with one"
+		}
+		return "", ""
+	}
+	switch {
+	case placement.Type == PlacementAPIKey && r.Username != "":
+		return "credential_placement.type", "must be keycard-password, because username makes the secret a password"
+	case placement.Type == PlacementPassword && r.Username == "":
+		return usernameKey, "is required with a keycard-password placement"
+	case placement.Type == PlacementAPIKey:
+		return apiKeyProblem(*placement)
+	case placement.Type == PlacementPassword:
+		return passwordProblem(*placement)
+	default:
+		return "credential_placement.type", "must be keycard-api-key or keycard-password"
+	}
+}
+
+func apiKeyProblem(placement CredentialPlacement) (string, string) {
+	switch {
+	case placement.Username != PlacementEntry{} || placement.Password != PlacementEntry{}:
+		return placementKey, "sets username or password, which only a keycard-password placement has"
+	case !slices.Contains([]string{"header", "query", "cookie", "scheme"}, placement.In):
+		return "credential_placement.in", "must be header, query, cookie or scheme"
+	case !placementNameRE.MatchString(placement.Name):
+		return "credential_placement.name", notAToken
+	case placement.SchemeParameter != "" && placement.In != "scheme":
+		return "credential_placement.scheme_parameter", "is only for in: scheme"
+	case placement.SchemeParameter != "" && !placementNameRE.MatchString(placement.SchemeParameter):
+		return "credential_placement.scheme_parameter", notAToken
+	}
+	return "", ""
+}
+
+func passwordProblem(placement CredentialPlacement) (string, string) {
+	if placement.In != "" || placement.Name != "" || placement.SchemeParameter != "" {
+		return placementKey, "sets in, name or scheme_parameter, which only a keycard-api-key placement has"
+	}
+	entries := []struct {
+		key   string
+		entry PlacementEntry
+	}{{usernameKey, placement.Username}, {"password", placement.Password}}
+	for _, e := range entries {
+		key, entry := e.key, e.entry
+		switch {
+		case entry.In != "header" && entry.In != "query":
+			return "credential_placement." + key + ".in", "must be header or query"
+		case !placementNameRE.MatchString(entry.Name):
+			return "credential_placement." + key + ".name", notAToken
+		}
+	}
+	if placement.Username.In == placement.Password.In &&
+		strings.EqualFold(placement.Username.Name, placement.Password.Name) {
+		return placementKey, "puts the username and the password in the same place"
+	}
+	return "", ""
 }
 
 // checkIssuer applies checkURL and refuses a port. It also refuses a query
@@ -581,9 +721,26 @@ func LoadSecrets(
 	if err != nil {
 		return nil, err
 	}
+	resources, err := resourceSecrets(values.Resources, lookupEnv, readFile)
+	if err != nil {
+		return nil, err
+	}
+	if err = checkLegacyPlacement(values.Resources, resources); err != nil {
+		return nil, err
+	}
+	return &Secrets{ManagementClientSecret: management, Resource: resources}, nil
+}
+
+// resourceSecrets reads the secret of each static resource, by identifier,
+// and refuses when any is missing or empty.
+func resourceSecrets(
+	all []ResourceValues,
+	lookupEnv func(string) (string, bool),
+	readFile func(string) ([]byte, error),
+) (map[string]string, error) {
 	resources := map[string]string{}
 	var missing []string
-	for i, resource := range values.Resources {
+	for i, resource := range all {
 		switch {
 		case resource.SecretEnv != "":
 			value, ok := lookupEnv(resource.SecretEnv)
@@ -605,7 +762,27 @@ func LoadSecrets(
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("%w: unset: %s", ErrMissingSecret, strings.Join(missing, ", "))
 	}
-	return &Secrets{ManagementClientSecret: management, Resource: resources}, nil
+	return resources, nil
+}
+
+// checkLegacyPlacement refuses a token that starts with a legacy keycard+
+// placement prefix. The zone issues such a token as Bearer, prefix included,
+// even with a keycard-api-key placement. tokens maps an identifier to its
+// secret.
+func checkLegacyPlacement(resources []ResourceValues, tokens map[string]string) error {
+	legacyPrefixes := []string{"keycard+query:", "keycard+header:", "keycard+authorization:"}
+	for i, resource := range resources {
+		token := tokens[resource.Identifier]
+		if resource.Username != "" || !slices.ContainsFunc(legacyPrefixes, func(prefix string) bool {
+			return strings.HasPrefix(token, prefix)
+		}) {
+			continue
+		}
+		field := fmt.Sprintf("resources[%d]", i)
+		return onField(field, fmt.Errorf("%w: %s: the token starts with a keycard+ placement prefix. "+
+			"Store the bare token and set credential_placement", ErrValues, field))
+	}
+	return nil
 }
 
 func managementSecret(

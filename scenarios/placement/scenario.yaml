@@ -1,0 +1,45 @@
+# Testing and illustration only. httpbin.org is a public echo service, not a
+# real API. Each httpbin resource shows one credential placement, and
+# `sandbox check` reads the echo to check where the credential arrived.
+# docs/local.md documents the keys.
+title: Credential placement examples against httpbin (testing only)
+inputs:
+  - id: httpbin
+    kind: secret
+    prompt: Any value. httpbin.org echoes it back, so do not use a real secret
+resources:
+  - {identifier: https://httpbin.org/anything/bearer, name: httpbin Bearer, credential: httpbin, echo: true}
+  - {identifier: https://httpbin.org/anything/basic, name: httpbin Basic, credential: httpbin, echo: true,
+     username: demo-user}
+  - {identifier: https://httpbin.org/anything/key-header, name: httpbin API key in a header, credential: httpbin,
+     echo: true, credential_placement: {type: keycard-api-key, in: header, name: X-Api-Key}}
+  - {identifier: https://httpbin.org/anything/key-query, name: httpbin API key in a query, credential: httpbin,
+     echo: true, credential_placement: {type: keycard-api-key, in: query, name: api_key}}
+  - {identifier: https://httpbin.org/anything/key-cookie, name: httpbin API key in a cookie, credential: httpbin,
+     echo: true, credential_placement: {type: keycard-api-key, in: cookie, name: session}}
+  - {identifier: https://httpbin.org/anything/key-scheme, name: httpbin API key in a scheme, credential: httpbin,
+     echo: true, credential_placement: {type: keycard-api-key, in: scheme, name: Token, scheme_parameter: key}}
+  - {identifier: https://httpbin.org/anything/password, name: httpbin password, credential: httpbin, echo: true,
+     username: demo-client, credential_placement: {type: keycard-password,
+       username: {in: header, name: X-Client-Id}, password: {in: query, name: client_secret}}}
+endpoints:
+  # The checks fetch pypi.org.
+  - url: https://pypi.org
+  - url: https://files.pythonhosted.org
+  # The proxy writes a Bearer token where the endpoint's placement says. It
+  # writes any other token where the zone's credential_placement says, and
+  # ignores the endpoint's placement. Every credentialed endpoint still needs
+  # a placement.
+  - url: https://httpbin.org/anything/bearer
+    credential: &bearer
+      placement: {kind: header, name: Authorization, template: "Bearer {credential}"}
+  - {url: https://httpbin.org/anything/basic, credential: *bearer}
+  - {url: https://httpbin.org/anything/key-header, credential: *bearer}
+  - {url: https://httpbin.org/anything/key-query, credential: *bearer}
+  - {url: https://httpbin.org/anything/key-cookie, credential: *bearer}
+  - {url: https://httpbin.org/anything/key-scheme, credential: *bearer}
+  - {url: https://httpbin.org/anything/password, credential: *bearer}
+agent:
+  args: [sleep, infinity]
+run:
+  mode: checks

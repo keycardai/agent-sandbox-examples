@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,6 +26,9 @@ const (
 	pageSize              = 100
 	tokenCredential       = "token"
 	versionKey            = "version"
+	// placementKey is the resource field keycard-go does not model. Requests
+	// set it with option.WithJSONSet, and ResourcePlacement reads it.
+	placementKey = "credential_placement"
 )
 
 // TokenCredentialVersion is the version of the token credentials zone-setup
@@ -266,15 +270,33 @@ func (s *Session) FindResource(ctx context.Context, identifier string) (keycard.
 	}
 }
 
+// ResourcePlacement returns the resource's credential placement, or nil when
+// it has none. Every error wraps ErrAPI.
+func ResourcePlacement(resource keycard.Resource) (*CredentialPlacement, error) {
+	raw := resource.JSON.ExtraFields[placementKey].Raw()
+	if raw == "" || raw == "null" {
+		return nil, nil //nolint:nilnil // No placement is not an error.
+	}
+	var placement CredentialPlacement
+	if err := json.Unmarshal([]byte(raw), &placement); err != nil {
+		return nil, fmt.Errorf("%w: the resource %s has a credential_placement zone-setup cannot read", ErrAPI, resource.ID)
+	}
+	return &placement, nil
+}
+
 // CreateResource creates the resource with its credential provider and
-// returns its id.
+// credential placement, and returns its id.
 func (s *Session) CreateResource(ctx context.Context, resource ResourceValues, providerID string) (string, error) {
+	var opts []option.RequestOption
+	if resource.CredentialPlacement != nil {
+		opts = append(opts, option.WithJSONSet(placementKey, resource.CredentialPlacement))
+	}
 	created, err := s.zones.Resources.New(ctx, s.Zone.ID, keycard.ZoneResourceNewParams{
 		Identifier:           resource.Identifier,
 		Name:                 resource.Name,
 		Prefix:               keycard.Bool(resource.Prefix),
 		CredentialProviderID: keycard.String(providerID),
-	})
+	}, opts...)
 	if err != nil {
 		return "", fmt.Errorf("%w: create resource %s: %w", ErrAPI, resource.Identifier, requestError(err))
 	}
@@ -284,13 +306,19 @@ func (s *Session) CreateResource(ctx context.Context, resource ResourceValues, p
 	return created.ID, nil
 }
 
-// PatchResource sets the resource's prefix and credential provider.
-func (s *Session) PatchResource(ctx context.Context, resourceID string, prefix bool, providerID string) error {
+// PatchResource sets the resource's prefix, credential provider and
+// credential placement. A nil placement removes the resource's placement.
+func (s *Session) PatchResource(
+	ctx context.Context,
+	resourceID string,
+	resource ResourceValues,
+	providerID string,
+) error {
 	updated, err := s.zones.Resources.Update(ctx, resourceID, keycard.ZoneResourceUpdateParams{
 		ZoneID:               s.Zone.ID,
-		Prefix:               keycard.Bool(prefix),
+		Prefix:               keycard.Bool(resource.Prefix),
 		CredentialProviderID: keycard.String(providerID),
-	})
+	}, option.WithJSONSet(placementKey, resource.CredentialPlacement))
 	if err != nil {
 		return fmt.Errorf("%w: update resource %s: %w", ErrAPI, resourceID, requestError(err))
 	}
@@ -300,39 +328,57 @@ func (s *Session) PatchResource(ctx context.Context, resourceID string, prefix b
 	return nil
 }
 
-// FindSecret returns the id of the token secret stored for the resource, or
-// "" when there is none. The exchange reads the resource's first secret, so
-// more than one secret, or one that is not a token, is refused. Every error
-// wraps ErrAPI.
-func (s *Session) FindSecret(ctx context.Context, resourceID string) (string, error) {
+// FindSecret returns the secret stored for the resource, with its ID and
+// Type. Its ID is "" when there is none. The exchange reads the resource's
+// first secret, so more than one secret is refused. A secret that is neither
+// a token nor a password is refused too. Every error wraps ErrAPI.
+func (s *Session) FindSecret(ctx context.Context, resourceID string) (keycard.Secret, error) {
 	all, err := s.listSecrets(ctx, resourceID)
 	if err != nil {
-		return "", err
+		return keycard.Secret{}, err
 	}
 	for _, secret := range all {
 		if secret.ID == "" || secret.EntityID != resourceID {
-			return "", fmt.Errorf("%w: a secret listed for resource %s has no id or another entity_id",
+			return keycard.Secret{}, fmt.Errorf("%w: a secret listed for resource %s has no id or another entity_id",
 				ErrAPI, resourceID)
 		}
 	}
 	switch {
 	case len(all) > 1:
-		return "", fmt.Errorf("%w: %d secrets are stored for resource %s", ErrAPI, len(all), resourceID)
-	case len(all) == 1 && all[0].Type != keycard.SecretTypeToken:
-		return "", fmt.Errorf("%w: the secret stored for resource %s is not a token", ErrAPI, resourceID)
+		return keycard.Secret{}, fmt.Errorf("%w: %d secrets are stored for resource %s", ErrAPI, len(all), resourceID)
+	case len(all) == 1 && !slices.Contains(storedTypes, all[0].Type):
+		return keycard.Secret{}, fmt.Errorf("%w: the secret stored for resource %s is neither a token nor a password",
+			ErrAPI, resourceID)
 	case len(all) == 1:
-		return all[0].ID, nil
+		return all[0], nil
 	default:
-		return "", nil
+		return keycard.Secret{}, nil
 	}
 }
 
-// CreateSecret stores token as the resource's credential, named name.
-func (s *Session) CreateSecret(ctx context.Context, resourceID, name, token string) error {
+// storedTypes are the secret types Session stores.
+//
+//nolint:gochecknoglobals // A fixed list.
+var storedTypes = []keycard.SecretType{keycard.SecretTypeToken, keycard.SecretTypePassword}
+
+// secretType is the type of secret Session stores for the resource: a
+// password when it has a Username, else a token.
+func (r ResourceValues) secretType() keycard.SecretType {
+	if r.Username != "" {
+		return keycard.SecretTypePassword
+	}
+	return keycard.SecretTypeToken
+}
+
+// CreateSecret stores value as the resource's credential, named
+// resource.SecretName(). It stores a password with the resource's Username,
+// else a token.
+func (s *Session) CreateSecret(ctx context.Context, resourceID string, resource ResourceValues, value string) error {
+	token, password := secretData(resource, value)
 	created, err := s.zones.Secrets.New(ctx, s.Zone.ID, keycard.ZoneSecretNewParams{
-		Name:     name,
+		Name:     resource.SecretName(),
 		EntityID: resourceID,
-		Data:     keycard.ZoneSecretNewParamsDataUnion{OfToken: tokenData(token)},
+		Data:     keycard.ZoneSecretNewParamsDataUnion{OfToken: token, OfPassword: password},
 	})
 	if err != nil {
 		return fmt.Errorf("%w: create secret for resource %s: %w", ErrAPI, resourceID, requestError(err))
@@ -343,11 +389,13 @@ func (s *Session) CreateSecret(ctx context.Context, resourceID, name, token stri
 	return nil
 }
 
-// UpdateSecret replaces the secret's token.
-func (s *Session) UpdateSecret(ctx context.Context, secretID, token string) error {
+// UpdateSecret replaces the secret's value. The secret's type must be
+// resource.secretType(). The management API does not change a secret's type.
+func (s *Session) UpdateSecret(ctx context.Context, secretID string, resource ResourceValues, value string) error {
+	token, password := secretData(resource, value)
 	updated, err := s.zones.Secrets.Update(ctx, secretID, keycard.ZoneSecretUpdateParams{
 		ZoneID: s.Zone.ID,
-		Data:   keycard.ZoneSecretUpdateParamsDataUnion{OfToken: tokenData(token)},
+		Data:   keycard.ZoneSecretUpdateParamsDataUnion{OfToken: token, OfPassword: password},
 	})
 	if err != nil {
 		return fmt.Errorf("%w: update secret %s: %w", ErrAPI, secretID, requestError(err))
@@ -358,8 +406,27 @@ func (s *Session) UpdateSecret(ctx context.Context, secretID, token string) erro
 	return nil
 }
 
-func tokenData(token string) *keycard.SecretTokenFieldsParam {
-	return &keycard.SecretTokenFieldsParam{Token: token, Type: keycard.SecretTokenFieldsTypeToken}
+// DeleteSecret deletes the secret.
+func (s *Session) DeleteSecret(ctx context.Context, secretID string) error {
+	err := s.zones.Secrets.Delete(ctx, secretID, keycard.ZoneSecretDeleteParams{ZoneID: s.Zone.ID})
+	if err != nil {
+		return fmt.Errorf("%w: delete secret %s: %w", ErrAPI, secretID, requestError(err))
+	}
+	return nil
+}
+
+// secretData returns the secret's data: a password when the resource has a
+// Username, else a token. The other return value is nil.
+func secretData(
+	resource ResourceValues,
+	value string,
+) (*keycard.SecretTokenFieldsParam, *keycard.SecretPasswordFieldsParam) {
+	if resource.secretType() == keycard.SecretTypePassword {
+		return nil, &keycard.SecretPasswordFieldsParam{
+			Username: resource.Username, Password: value, Type: keycard.SecretPasswordFieldsTypePassword,
+		}
+	}
+	return &keycard.SecretTokenFieldsParam{Token: value, Type: keycard.SecretTokenFieldsTypeToken}, nil
 }
 
 // ApplicationDependencies returns the ids of the resources the application

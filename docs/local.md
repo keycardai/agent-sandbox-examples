@@ -22,7 +22,7 @@ zone fetches `<issuer>/.well-known/openid-configuration` and compares its
   management API can't create users. Add one in the Keycard console, or
   have the person sign in to the zone.
 - Docker able to reach `ghcr.io`. The charts pin the egress-proxy release
-  `v0.2.2` of the three images (`ghcr.io/keycardai/egress-netsetup`,
+  `v0.3.1` of the three images (`ghcr.io/keycardai/egress-netsetup`,
   `ghcr.io/keycardai/egress-proxy` and `ghcr.io/keycardai/sandbox-base`)
   by digest, and the cluster pulls them. They are public, so Docker pulls
   them without `docker login`.
@@ -98,6 +98,13 @@ acts as them. With a personal access token, every user's sandbox acts as
 the token's owner. With an OpenRouter API key, `sandbox check` also has the
 agent fetch the key's details from OpenRouter. That call does not run a
 model.
+
+A resource that sets `echo: true` has a URL that echoes the request, as
+`https://httpbin.org/anything` does. For each one, `sandbox check` fetches
+the URL from the agent without a credential. It passes when the echo holds
+the stored secret where the resource's `username` and
+`credential_placement` say, and does not hold an `Authorization` header
+unless the credential goes there. The check never prints what the URL echoed.
 
 ## More than one agent
 
@@ -185,7 +192,7 @@ keys:
 |---|---|
 | `title` | the name `sandbox init` shows |
 | `inputs` | the questions `sandbox init` asks, in order. Each has an `id` of lowercase letters, digits and dashes, and a `kind`. |
-| `resources` | the zone-setup resources. Each has an `identifier`, a `name`, and a `credential` that names a `secret` or `github` input. `sandbox init` writes each with `prefix: true`. |
+| `resources` | the zone-setup resources. Each has an `identifier`, a `name`, and a `credential` that names a `secret` or `github` input. `sandbox init` writes each with `prefix: true`. A resource whose `credential` names a `secret` input may also set `username` and `credential_placement`, which go to zone-setup as written. `zone-setup.example.yaml` documents them. It may also set `echo: true`, for a URL that echoes the request. `sandbox check` then checks where the credential arrived. |
 | `endpoints` | the sandbox chart's `endpoints`, as `sandbox/values.yaml` documents them |
 | `agent.args` | the agent container's args, which the sandbox-base entrypoint runs |
 | `agent.env` | the agent's environment. `{id}` in a value is the answer to the text input `id`. |
@@ -206,9 +213,10 @@ to the request. If the agent needs the variable set, set it to a
 placeholder. `sandbox` refuses a scenario whose `agent.env` names a secret
 input.
 
-The checks fetch `https://pypi.org/simple/` and `https://api.github.com/user`
-from the agent, so every scenario must list `pypi.org` and GitHub in
-`endpoints`.
+The checks fetch `https://pypi.org/simple/` from the agent, so every
+scenario must list `pypi.org` in `endpoints`. They also fetch
+`https://api.github.com/user`, unless the scenario lists no
+`https://api.github.com` resource.
 
 With a `Dockerfile`, `sandbox run` builds the agent image from the
 scenario's directory, tags it `ghcr.io/keycardai/sandbox-<name>:local-<digest>`,
@@ -233,6 +241,15 @@ scenario's directory, or zone-setup replaces the agent's token credential,
 `run` deletes the pod and the controller creates it again.
 `run` also replaces a pod whose agent exited, and a pod without the
 annotation, such as one left by a run that stopped before the pod was Ready.
+
+## The placement scenario
+
+The `placement` scenario is for testing and illustration only. It shows
+each kind of credential placement against `https://httpbin.org/anything`,
+a public echo service. Each of its resources sets a different `username`
+or `credential_placement`, and `sandbox check` reads the echo to check
+where the credential arrived. `sandbox init` asks for one value, which
+every resource uses. httpbin.org sees it, so do not use a real secret.
 
 ## The pi scenario
 

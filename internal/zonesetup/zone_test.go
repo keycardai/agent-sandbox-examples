@@ -340,8 +340,8 @@ func (u fakeUser) toJSON() map[string]any {
 
 type fakeCredential struct {
 	id, applicationID, typ, providerID, subject string
-	// version is left out of the JSON when it is 0, as the zone leaves out a
-	// version 1 credential's version.
+	// version is left out of the JSON when it is 0. The zone sends 1 or 2
+	// for a token credential, and no version for other types.
 	version int
 }
 
@@ -943,6 +943,10 @@ func TestResource(t *testing.T) {
 		Name:       "GitHub API",
 		SecretEnv:  "GITHUB_TOKEN",
 	}
+	apiKey := static
+	apiKey.CredentialPlacement = &zonesetup.CredentialPlacement{
+		Type: zonesetup.PlacementAPIKey, In: "scheme", Name: "Token", SchemeParameter: "key",
+	}
 	cases := []struct {
 		name      string
 		resource  zonesetup.ResourceValues
@@ -970,9 +974,18 @@ func TestResource(t *testing.T) {
 				`"credential_provider_id":"provider-gh"}`,
 		},
 		{
-			name: "found with another prefix and provider is patched", resource: static,
+			name: "none is created with its placement", resource: apiKey, providers: []fakeProvider{vault},
+			wantID: "resource-new-1",
+			wantPost: `{"identifier":"https://api.github.com","name":"GitHub API","prefix":false,` +
+				`"credential_provider_id":"provider-vault","credential_placement":` +
+				`{"type":"keycard-api-key","in":"scheme","name":"Token","scheme_parameter":"key"}}`,
+		},
+		{
+			name: "found with another prefix and provider is patched, removing any placement", resource: static,
 			providers: []fakeProvider{github, vault}, resources: []fakeResource{{resourceK, githubAPI, true, providerGH}},
-			wantID: resourceK, wantPatch: `{"prefix":false,"credential_provider_id":"provider-vault"}`,
+			wantID: resourceK,
+			wantPatch: `{"prefix":false,"credential_provider_id":"provider-vault",` +
+				`"credential_placement":null}`,
 		},
 		{
 			name: "a null patch response is refused", resource: static,
@@ -1021,7 +1034,7 @@ func TestResource(t *testing.T) {
 				case tc.wantPost != "":
 					resourceID, err = session.CreateResource(t.Context(), tc.resource, providerID)
 				case found.Prefix != tc.resource.Prefix || found.CredentialProviderID != providerID:
-					err = session.PatchResource(t.Context(), resourceID, tc.resource.Prefix, providerID)
+					err = session.PatchResource(t.Context(), resourceID, tc.resource, providerID)
 				}
 				if resourceID != tc.wantID {
 					t.Errorf("id = %q, want %q", resourceID, tc.wantID)
@@ -1040,23 +1053,37 @@ func TestSecret(t *testing.T) {
 	t.Parallel()
 	fake := &fakeAPI{zones: []fakeItem{{zoneA, issuerA}}, secrets: []fakeVaultSecret{{"secret-other", "resource-1"}}}
 	session := connectZoneA(t, fake)
-	secretID, err := session.FindSecret(t.Context(), resourceK)
-	if err != nil || secretID != "" {
-		t.Fatalf("FindSecret = %q, %v, want none", secretID, err)
+	secret, err := session.FindSecret(t.Context(), resourceK)
+	if err != nil || secret.ID != "" {
+		t.Fatalf("FindSecret = %q, %v, want none", secret.ID, err)
 	}
-	if err = session.CreateSecret(t.Context(), resourceK, "GITHUB_TOKEN", resourceToken); err != nil {
+	if err = session.CreateSecret(t.Context(), resourceK, githubToken, resourceToken); err != nil {
 		t.Fatalf("CreateSecret: %v", err)
 	}
 	assertBodies(t, "POST", fake.posts,
 		`{"name":"GITHUB_TOKEN","entity_id":"resource-k","data":{"type":"token","token":"resource-token-secret"}}`)
-	if secretID, err = session.FindSecret(t.Context(), resourceK); err != nil || secretID != "secret-new-1" {
-		t.Fatalf("FindSecret = %q, %v, want secret-new-1", secretID, err)
+	secret, err = session.FindSecret(t.Context(), resourceK)
+	if err != nil || secret.ID != "secret-new-1" || secret.Type != keycard.SecretTypeToken {
+		t.Fatalf("FindSecret = %q %q, %v, want secret-new-1 token", secret.ID, secret.Type, err)
 	}
-	if err = session.UpdateSecret(t.Context(), secretID, resourceToken); err != nil {
+	if err = session.UpdateSecret(t.Context(), secret.ID, githubToken, resourceToken); err != nil {
 		t.Fatalf("UpdateSecret: %v", err)
 	}
 	assertBodies(t, "PATCH", fake.patches, `{"data":{"type":"token","token":"resource-token-secret"}}`)
+	fake.posts, fake.patches = nil, nil
+	password := githubToken
+	password.Username = clientName
+	if err = session.CreateSecret(t.Context(), resourceK, password, resourceToken); err != nil {
+		t.Fatalf("CreateSecret: %v", err)
+	}
+	assertBodies(t, "POST", fake.posts, `{"name":"GITHUB_TOKEN","entity_id":"resource-k",`+
+		`"data":{"type":"password","username":"client-1","password":"resource-token-secret"}}`)
 }
+
+// githubToken is a resource whose token GITHUB_TOKEN holds.
+//
+//nolint:gochecknoglobals,gosec // G101: SecretEnv names a variable, not a credential.
+var githubToken = zonesetup.ResourceValues{Identifier: githubAPI, SecretEnv: "GITHUB_TOKEN"}
 
 func TestSecretErrorsHoldNoToken(t *testing.T) {
 	t.Parallel()
@@ -1072,8 +1099,9 @@ func TestSecretErrorsHoldNoToken(t *testing.T) {
 	}
 	session := connectZoneA(t, fake)
 	for name, err := range map[string]error{
-		"CreateSecret": session.CreateSecret(t.Context(), resourceK, "GITHUB_TOKEN", resourceToken),
-		"UpdateSecret": session.UpdateSecret(t.Context(), "secret-k", resourceToken),
+		"CreateSecret": session.CreateSecret(t.Context(), resourceK, githubToken, resourceToken),
+		"UpdateSecret": session.UpdateSecret(t.Context(), "secret-k", githubToken, resourceToken),
+		"DeleteSecret": session.DeleteSecret(t.Context(), "secret-k"),
 	} {
 		refuseLeaks(t, err)
 		if !errors.Is(err, zonesetup.ErrAPI) {
@@ -1105,7 +1133,7 @@ func TestUserAccess(t *testing.T) {
 		{
 			name: "found is not written", users: []fakeUser{bob, ada},
 			credentials: []fakeCredential{
-				{"credential-1", appK, tokenType, providerK, "system:serviceaccount:agents:user-2", 0},
+				{"credential-1", appK, tokenType, providerK, "system:serviceaccount:agents:user-2", 1},
 				{"credential-2", appK, "password", "", "", 0},
 				{existingK, appK, tokenType, providerK, subject, 2},
 			},
@@ -1124,8 +1152,8 @@ func TestUserAccess(t *testing.T) {
 		{
 			name: "a missing credential is created beside a bare-star one", users: []fakeUser{ada},
 			credentials: []fakeCredential{
-				{"credential-1", appK, tokenType, "provider-other", subject, 0},
-				{"credential-star", appK, tokenType, providerK, "*", 0},
+				{"credential-1", appK, tokenType, "provider-other", subject, 1},
+				{"credential-star", appK, tokenType, providerK, "*", 1},
 			},
 			want: zonesetup.TokenCredential{ID: "credential-new-1", Version: 2},
 			wantPost: `{"application_id":"application-k","provider_id":"provider-k","type":"token",` +
@@ -1148,16 +1176,16 @@ func TestUserAccess(t *testing.T) {
 		{
 			name: "a wildcard credential for the provider is refused", users: []fakeUser{ada},
 			credentials: []fakeCredential{
-				{existingK, appK, tokenType, providerK, subject, 0},
-				{"credential-any", appK, tokenType, providerK, "system:serviceaccount:agents:*", 0},
+				{existingK, appK, tokenType, providerK, subject, 1},
+				{"credential-any", appK, tokenType, providerK, "system:serviceaccount:agents:*", 1},
 			},
 			wantErr: zonesetup.ErrCredentialWildcard,
 		},
 		{
 			name: "two credentials for the subject are refused", users: []fakeUser{ada},
 			credentials: []fakeCredential{
-				{existingK, appK, tokenType, providerK, subject, 0},
-				{"credential-j", appK, tokenType, providerK, subject, 0},
+				{existingK, appK, tokenType, providerK, subject, 1},
+				{"credential-j", appK, tokenType, providerK, subject, 1},
 			},
 			wantErr: zonesetup.ErrAPI,
 		},
@@ -1170,8 +1198,7 @@ func TestUserAccess(t *testing.T) {
 			wantErr: zonesetup.ErrAPI,
 		},
 		{
-			// Without this check, every run against a zone that drops the
-			// version replaces the credential.
+			// The run must not send a version 1 credential's ID as client_id.
 			name: "a created credential that is not version 2 is refused", users: []fakeUser{ada},
 			handlers: map[string]http.HandlerFunc{credentialsA: func(
 				w http.ResponseWriter, r *http.Request,
@@ -1180,7 +1207,7 @@ func TestUserAccess(t *testing.T) {
 					rawBody(`{"items":[],"pagination":{"after_cursor":""}}`)(w, r)
 					return
 				}
-				rawBody(`{"id":"credential-v1","type":"token"}`)(w, r)
+				rawBody(`{"id":"credential-v1","type":"token","version":1}`)(w, r)
 			}},
 			wantErr: zonesetup.ErrAPI,
 		},

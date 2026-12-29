@@ -48,9 +48,9 @@ const devTag = "local"
 // pinnedImages returns the images the charts pin.
 func pinnedImages() []string {
 	return []string{
-		"ghcr.io/keycardai/egress-netsetup:v0.2.2@sha256:9aedd628c613a601e9000d623ff6113776ed4e2bf93374f79d08711e4b333d6a",
-		"ghcr.io/keycardai/egress-proxy:v0.2.2@sha256:622c95f17abbca45627cb06cfd6a672e12dc7e138ba83863623a9e5c0865422d",
-		"ghcr.io/keycardai/sandbox-base:v0.2.2@sha256:48829d1953ac8f3d6931ea6078c583236fdcf31a092c33c156731cedfb41666f",
+		"ghcr.io/keycardai/egress-netsetup:v0.3.1@sha256:bd5dd04e08beace5491d7e1bf98cf25714efcd2e2c4a32aa8672c98eecd1ce28",
+		"ghcr.io/keycardai/egress-proxy:v0.3.1@sha256:43434e306600c04978a80160e13544a0552b8f97ef88720a61cfbc4927b2e937",
+		"ghcr.io/keycardai/sandbox-base:v0.3.1@sha256:cb83375b7837b52404efda9520b7c55c5234d64d0a25ad50406f69cf07d551c5",
 	}
 }
 
@@ -132,7 +132,8 @@ esac
 
 // TestCheck runs the checks against a fake sandbox. A failing check prints
 // the value it got and counts toward ErrCheck. The OpenRouter check runs only
-// when the zone-setup values file has an OpenRouter resource.
+// when the zone-setup values file has an OpenRouter resource. The GitHub
+// check is skipped only for a demo that lists no GitHub resource.
 func TestCheck(t *testing.T) {
 	t.Parallel()
 
@@ -141,10 +142,12 @@ func TestCheck(t *testing.T) {
 		sandbox    fakeSandbox
 		login      string
 		openRouter bool
-		want       []error
-		wantText   string
-		wantOut    []string
-		notOut     []string
+		// demo is the scenario.yaml of the demo, or "" for none.
+		demo     string
+		want     []error
+		wantText string
+		wantOut  []string
+		notOut   []string
 	}{
 		{
 			name:    "every check passes",
@@ -184,6 +187,18 @@ func TestCheck(t *testing.T) {
 			wantOut: []string{
 				"  FAIL  credentialed: https://openrouter.ai/api/v1/key returned 502 (proxy: exchange_denied: access_denied)\n",
 			},
+		},
+		{
+			name:    "demo without GitHub",
+			sandbox: healthy(),
+			demo: `title: no GitHub
+inputs: [{id: echo, kind: secret, prompt: Echo}]
+resources: [{identifier: https://httpbin.org/anything, credential: echo, echo: true}]
+endpoints: [{url: https://pypi.org}]
+run: {mode: checks}
+`,
+			wantOut: []string{checkOK},
+			notOut:  []string{"api.github.com"},
 		},
 		{
 			name:    "agent does not trust the proxy yet",
@@ -302,7 +317,11 @@ func TestCheck(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			local, _ := newLocal(t, sandbox.Settings{}, tc.sandbox.script())
+			if tc.demo != "" {
+				addScenario(t, local.Root, sandbox.DefaultScenario, tc.demo, false)
+			}
 			if tc.openRouter {
+				linkCharts(t, local.Root)
 				local.Store = sandbox.NewStore(sandbox.NoConfig, &sandbox.Config{Demo: sandbox.ConfigDemo{
 					Credentials: []sandbox.ConfigCredential{{Identifier: openRouterAPI, Secret: "k"}},
 				}}, nil)
@@ -1017,6 +1036,133 @@ func TestRunSecrets(t *testing.T) {
 			}
 			if !errors.Is(err, sandbox.ErrZoneSetup) || !errors.Is(err, zonesetup.ErrAuth) {
 				t.Fatalf("err = %v, want zone-setup to get past its secrets and fail to sign in", err)
+			}
+		})
+	}
+}
+
+// TestCheckEcho checks where the proxy wrote each kind of credential, from
+// what an echo URL returns. Each row is one resource of the demo with echo
+// set, and the echo of the agent's request to it.
+func TestCheckEcho(t *testing.T) {
+	t.Parallel()
+	const (
+		echoURL    = "https://httpbin.org/anything/echo"
+		echoSecret = "s3cret"
+		bearer     = `{"Authorization":"Bearer s3cret"}`
+		keyHeader  = "credential_placement: {type: keycard-api-key, in: header, name: X-Api-Key}"
+		keyQuery   = "credential_placement: {type: keycard-api-key, in: query, name: api_key}"
+		notKey     = " does not hold the stored Keycard-API-Key\n"
+	)
+	for _, tc := range []struct {
+		name, resource, echo, want string
+		// noStatus makes the fake print the echo without curl's status.
+		noStatus, wantErr bool
+	}{
+		{
+			name: "Bearer", echo: `{"args":{},"headers":` + bearer + `}`,
+			want: "PASS  credential placement: " + echoURL + " got Bearer in header Authorization\n",
+		},
+		{
+			name: "Basic", resource: "username: client-1",
+			echo: `{"args":{},"headers":{"Authorization":"Basic Y2xpZW50LTE6czNjcmV0"}}`,
+			want: "PASS  credential placement: " + echoURL + " got Basic in header Authorization\n",
+		},
+		{
+			name: "an API key in a header", resource: keyHeader,
+			echo: `{"args":{},"headers":{"X-Api-Key":"s3cret"}}`,
+			want: "PASS  credential placement: " + echoURL + " got Keycard-API-Key in header X-Api-Key\n",
+		},
+		{
+			name: "an API key in a query", resource: keyQuery,
+			echo: `{"args":{"api_key":"s3cret"},"headers":{}}`,
+			want: "PASS  credential placement: " + echoURL + " got Keycard-API-Key in query api_key\n",
+		},
+		{
+			name: "an API key in a cookie", resource: "credential_placement: {type: keycard-api-key, in: cookie, name: session}",
+			echo: `{"args":{},"headers":{"Cookie":"theme=dark; session=s3cret"}}`,
+			want: "PASS  credential placement: " + echoURL + " got Keycard-API-Key in cookie session\n",
+		},
+		{
+			name: "an API key in a scheme",
+			resource: "credential_placement: {type: keycard-api-key, in: scheme, name: Token, " +
+				"scheme_parameter: key}",
+			echo: `{"args":{},"headers":{"Authorization":"Token key=s3cret"}}`,
+			want: "PASS  credential placement: " + echoURL + " got Keycard-API-Key in header Authorization\n",
+		},
+		{
+			name: "a username and password",
+			resource: "username: client-1, credential_placement: {type: keycard-password, " +
+				"username: {in: header, name: X-Client-Id}, password: {in: query, name: client_secret}}",
+			echo: `{"args":{"client_secret":"s3cret"},"headers":{"X-Client-Id":"client-1"}}`,
+			want: "PASS  credential placement: " + echoURL +
+				" got Keycard-Password in header X-Client-Id and query client_secret\n",
+		},
+		{
+			name: "Bearer where a key belongs", resource: keyHeader,
+			echo:    `{"args":{},"headers":` + bearer + `}`,
+			want:    "FAIL  credential placement: " + echoURL + ": header X-Api-Key" + notKey,
+			wantErr: true,
+		},
+		{
+			name:     "the endpoint placement left in Authorization",
+			resource: keyQuery,
+			echo:     `{"args":{"api_key":"s3cret"},"headers":` + bearer + `}`,
+			want: "FAIL  credential placement: " + echoURL +
+				": header Authorization is present, want it removed\n",
+			wantErr: true,
+		},
+		{
+			name: "no status after the echo", echo: `{"args":{},"headers":` + bearer + `}`, noStatus: true,
+			want:    "FAIL  credential placement: " + echoURL + " failed: curl did not print a status\n",
+			wantErr: true,
+		},
+		{
+			name: "a key sent twice", resource: keyQuery,
+			echo:    `{"args":{"api_key":["s3cret","s3cret"]},"headers":{}}`,
+			want:    "FAIL  credential placement: " + echoURL + ": query api_key" + notKey,
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			status := `\n__sandbox_status__:200`
+			if tc.noStatus {
+				status = ""
+			}
+			script := healthy().script() + fmt.Sprintf(`
+case "$FAKE_TOOL $*" in
+*"exec %s -c agent -- curl -sS -w"*" %s") printf '%%s%s' '%s' ;;
+esac
+`, userID, echoURL, status, tc.echo)
+			local, _ := newLocal(t, nil, script)
+			resource := "{identifier: " + echoURL + ", name: Echo, credential: echo-key, echo: true"
+			if tc.resource != "" {
+				resource += ", " + tc.resource
+			}
+			addScenario(t, local.Root, "echo", "title: Echo\ninputs: [{id: echo-key, kind: secret, prompt: Key}]\n"+
+				"resources: ["+resource+"}]\nrun: {mode: checks}\n", false)
+			keychain := newTestKeychain()
+			keychain.secrets[managementName], keychain.secrets["echo-key"] = goodSecret, echoSecret
+			local.Store = sandbox.NewStore(sandbox.NoConfig, &sandbox.Config{
+				Account: sandbox.ConfigAccount{APIURL: localAPI, ClientID: clientID, Secret: managementName},
+				Zone:    sandbox.ConfigZone{ID: zoneID, URL: zoneURL},
+				Agents:  sandbox.ConfigAgents{Default: email},
+				Demo: sandbox.ConfigDemo{Name: "echo", Credentials: []sandbox.ConfigCredential{
+					{Identifier: echoURL, Name: "Echo", Secret: "echo-key"},
+				}},
+			}, keychain)
+			local.UseConfig()
+			out := &bytes.Buffer{}
+			local.Out = out
+			err := local.Check(t.Context(), sandbox.CheckTarget{
+				Cluster: cluster, Namespace: namespace, Pod: userID, UserID: userID,
+			})
+			if (err != nil) != tc.wantErr {
+				t.Errorf("err = %v, want an error: %t", err, tc.wantErr)
+			}
+			if !strings.Contains(out.String(), "  "+tc.want) || strings.Count(out.String(), echoSecret) != 0 {
+				t.Errorf("output lacks %q, or holds the secret\n%s", tc.want, out)
 			}
 		})
 	}

@@ -226,64 +226,125 @@ func ensureResource(
 	providerID string,
 ) (string, error) {
 	found, err := session.FindResource(ctx, resource.Identifier)
-	switch {
-	case err != nil:
+	if err != nil {
 		return "", fmt.Errorf("finding the resource %s: %w", resource.Identifier, err)
-	case found.ID == "" && opts.DryRun:
-		opts.sayf("would create a resource for %s", resource.Identifier)
-		return "", nil
-	case found.ID == "":
-		resourceID, err := session.CreateResource(ctx, resource, providerID)
-		if err != nil {
-			return "", fmt.Errorf("creating the resource %s: %w", resource.Identifier, err)
-		}
-		opts.sayf("created resource %s for %s", resourceID, resource.Identifier)
-		return resourceID, nil
-	case found.Prefix == resource.Prefix && found.CredentialProviderID == providerID:
+	}
+	if found.ID == "" {
+		return createResource(ctx, opts, session, resource, providerID)
+	}
+	placement, err := ResourcePlacement(found)
+	if err != nil {
+		return "", fmt.Errorf("finding the resource %s: %w", resource.Identifier, err)
+	}
+	switch {
+	case found.Prefix == resource.Prefix && found.CredentialProviderID == providerID &&
+		samePlacement(placement, resource.CredentialPlacement):
 		opts.sayf("found resource %s for %s", found.ID, resource.Identifier)
 		return found.ID, nil
 	case opts.DryRun:
 		opts.sayf("would patch resource %s for %s", found.ID, resource.Identifier)
 		return found.ID, nil
 	}
-	if err := session.PatchResource(ctx, found.ID, resource.Prefix, providerID); err != nil {
+	if err := session.PatchResource(ctx, found.ID, resource, providerID); err != nil {
 		return "", fmt.Errorf("patching the resource %s: %w", resource.Identifier, err)
 	}
 	opts.sayf("patched resource %s for %s", found.ID, resource.Identifier)
 	return found.ID, nil
 }
 
+// createResource creates the resource and returns its id, or "" in a dry
+// run.
+func createResource(
+	ctx context.Context,
+	opts *Options,
+	session *Session,
+	resource ResourceValues,
+	providerID string,
+) (string, error) {
+	if opts.DryRun {
+		opts.sayf("would create a resource for %s", resource.Identifier)
+		return "", nil
+	}
+	resourceID, err := session.CreateResource(ctx, resource, providerID)
+	if err != nil {
+		return "", fmt.Errorf("creating the resource %s: %w", resource.Identifier, err)
+	}
+	opts.sayf("created resource %s for %s", resourceID, resource.Identifier)
+	return resourceID, nil
+}
+
+func samePlacement(a, b *CredentialPlacement) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// ensureSecret stores value as the resource's secret. resourceID is "" in a
+// dry run that would create the resource.
 func ensureSecret(
 	ctx context.Context,
 	opts *Options,
 	session *Session,
 	resource ResourceValues,
-	resourceID, token string,
+	resourceID, value string,
 ) error {
-	if resourceID == "" {
-		opts.sayf("would store the %s credential for %s", resource.SecretName(), resource.Identifier)
+	var found keycard.Secret
+	if resourceID != "" {
+		var err error
+		if found, err = session.FindSecret(ctx, resourceID); err != nil {
+			return fmt.Errorf("finding the credential for %s: %w", resource.Identifier, err)
+		}
+	}
+	want := resource.secretType()
+	change := fmt.Sprintf("the %s %s for %s", resource.SecretName(), want, resource.Identifier)
+	verb, done := "store", "stored"
+	switch {
+	case found.ID == "":
+	case found.Type != want:
+		verb, done, change = "replace", "replaced", fmt.Sprintf("the stored %s with %s", found.Type, change)
+	default:
+		verb, done = "update", "updated"
+	}
+	if opts.DryRun || resourceID == "" {
+		opts.sayf("would %s %s", verb, change)
 		return nil
 	}
-	secretID, err := session.FindSecret(ctx, resourceID)
-	switch {
-	case err != nil:
-		return fmt.Errorf("finding the credential for %s: %w", resource.Identifier, err)
-	case secretID == "" && opts.DryRun:
-		opts.sayf("would store the %s credential for %s", resource.SecretName(), resource.Identifier)
-	case secretID == "":
-		if err := session.CreateSecret(ctx, resourceID, resource.SecretName(), token); err != nil {
-			return fmt.Errorf("storing the credential for %s: %w", resource.Identifier, err)
-		}
-		opts.sayf("stored the %s credential for %s", resource.SecretName(), resource.Identifier)
-	case opts.DryRun:
-		opts.sayf("would update the %s credential for %s", resource.SecretName(), resource.Identifier)
-	default:
-		if err := session.UpdateSecret(ctx, secretID, token); err != nil {
-			return fmt.Errorf("updating the credential for %s: %w", resource.Identifier, err)
-		}
-		opts.sayf("updated the %s credential for %s", resource.SecretName(), resource.Identifier)
+	if err := writeSecret(ctx, session, found, resourceID, resource, value); err != nil {
+		return fmt.Errorf("storing the credential for %s: %w", resource.Identifier, err)
 	}
+	opts.sayf("%s %s", done, change)
 	return nil
+}
+
+// writeSecret stores value as the resource's secret. found is the secret the
+// zone holds for the resource, with no ID when there is none. A secret of
+// another type is deleted and created again, because the management API does
+// not change a secret's type. If the create fails after the delete, the
+// error says to run zone-setup again.
+func writeSecret(
+	ctx context.Context,
+	session *Session,
+	found keycard.Secret,
+	resourceID string,
+	resource ResourceValues,
+	value string,
+) error {
+	switch {
+	case found.ID == "":
+	case found.Type == resource.secretType():
+		return session.UpdateSecret(ctx, found.ID, resource, value)
+	default:
+		if err := session.DeleteSecret(ctx, found.ID); err != nil {
+			return err
+		}
+		if err := session.CreateSecret(ctx, resourceID, resource, value); err != nil {
+			return fmt.Errorf("deleted the stored %s %s but did not create the %s; run zone-setup again to store it: %w",
+				found.Type, found.ID, resource.secretType(), err)
+		}
+		return nil
+	}
+	return session.CreateSecret(ctx, resourceID, resource, value)
 }
 
 func addMissingDependencies(
