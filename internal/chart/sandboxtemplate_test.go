@@ -45,12 +45,12 @@ func TestInstallSandboxTemplate(t *testing.T) {
 	var tmpl sandboxTemplate
 	const disabled, sharedCA, egressRun = "disabled", "shared-ca", "egress-run"
 	const (
-		netsetupImage = "ghcr.io/keycardai/egress-netsetup:v0.3.0" +
-			"@sha256:835a368581bfe2298b52641dba32a52dbae9e4d2cdb87c276ff4779f0aaaf22e"
-		proxyImage = "ghcr.io/keycardai/egress-proxy:v0.3.0" +
-			"@sha256:c6b14ff757c5fe02d08afda6213ebeb8f187d6fc5691375aca457ddf47204766"
-		baseImage = "ghcr.io/keycardai/sandbox-base:v0.3.0" +
-			"@sha256:988ecb0d3e793062a73f52f1389d7653a731c3cc3c0896fa3e39b2103be4ca8b"
+		netsetupImage = "ghcr.io/keycardai/egress-netsetup:v0.3.1" +
+			"@sha256:bd5dd04e08beace5491d7e1bf98cf25714efcd2e2c4a32aa8672c98eecd1ce28"
+		proxyImage = "ghcr.io/keycardai/egress-proxy:v0.3.1" +
+			"@sha256:43434e306600c04978a80160e13544a0552b8f97ef88720a61cfbc4927b2e937"
+		baseImage = "ghcr.io/keycardai/sandbox-base:v0.3.1" +
+			"@sha256:cb83375b7837b52404efda9520b7c55c5234d64d0a25ad50406f69cf07d551c5"
 	)
 	probe := func(route string) *corev1.ExecAction {
 		return &corev1.ExecAction{Command: []string{"/ko-app/egress-proxy", "probe", route}}
