@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/keycardai/keycard-go"
+	"github.com/keycardai/keycard-go/option"
 	"github.com/keycardai/keycard-go/packages/param"
 )
 
@@ -23,7 +24,20 @@ const (
 	requestTimeout        = 30 * time.Second
 	pageSize              = 100
 	tokenCredential       = "token"
+	versionKey            = "version"
 )
+
+// TokenCredentialVersion is the version of the token credentials zone-setup
+// creates. The zone matches a client_id in a token request only to a
+// version 2 credential, whose ID is that client_id.
+const TokenCredentialVersion = 2
+
+// TokenCredential is an application's token credential.
+type TokenCredential struct {
+	ID string
+	// Version is 1 when the zone does not say.
+	Version int
+}
 
 // Session is one authenticated run against the zone the values file names.
 type Session struct {
@@ -418,37 +432,66 @@ func (s *Session) FindUser(ctx context.Context, email string) (keycard.User, err
 	}
 }
 
-// FindTokenCredential returns the id of the application's token credential
-// that the provider verifies for subject, or "" when there is none. A bare
-// "*" subject, which the zone stores for a credential created without one,
-// matches only a literal "*" and is ignored. Every error wraps ErrAPI or
+// FindTokenCredential returns the application's token credential that the
+// provider verifies for subject, or a zero TokenCredential when there is none.
+// A bare "*" subject, which the zone stores for a credential created without
+// one, matches only a literal "*" and is ignored. Every error wraps ErrAPI or
 // ErrCredentialWildcard.
-func (s *Session) FindTokenCredential(ctx context.Context, applicationID, providerID, subject string) (string, error) {
+func (s *Session) FindTokenCredential(
+	ctx context.Context,
+	applicationID, providerID, subject string,
+) (TokenCredential, error) {
 	all, err := s.listCredentials(ctx, applicationID)
 	if err != nil {
-		return "", err
+		return TokenCredential{}, err
 	}
-	var found []string
+	var found []keycard.CredentialUnion
 	for _, credential := range all {
 		switch {
 		case credential.Type != tokenCredential, credential.ProviderID != providerID:
 		case wildcardSubject(credential.Subject):
-			return "", fmt.Errorf("%w: credential %s of application %s, for provider %s, has the subject %s",
-				ErrCredentialWildcard, credential.ID, applicationID, providerID, credential.Subject)
+			return TokenCredential{}, fmt.Errorf(
+				"%w: credential %s of application %s, for provider %s, has the subject %s",
+				ErrCredentialWildcard, credential.ID, applicationID, providerID, credential.Subject,
+			)
 		case credential.Subject == subject:
-			found = append(found, credential.ID)
+			found = append(found, credential)
 		}
 	}
 	switch {
 	case len(found) > 1:
-		return "", fmt.Errorf("%w: application %s has %d token credentials for %s",
+		return TokenCredential{}, fmt.Errorf("%w: application %s has %d token credentials for %s",
 			ErrAPI, applicationID, len(found), subject)
 	case len(found) == 0:
-		return "", nil
-	case found[0] == "":
-		return "", fmt.Errorf("%w: the token credential for %s has no id", ErrAPI, subject)
+		return TokenCredential{}, nil
+	case found[0].ID == "":
+		return TokenCredential{}, fmt.Errorf("%w: the token credential for %s has no id", ErrAPI, subject)
+	}
+	version, err := credentialVersion(found[0].ID, found[0].RawJSON())
+	if err != nil {
+		return TokenCredential{}, err
+	}
+	return TokenCredential{ID: found[0].ID, Version: version}, nil
+}
+
+// credentialVersion reads the version from raw, the JSON of token
+// credential credentialID. keycard-go does not decode it. An absent version
+// is 1. A version other than 1 or 2 wraps ErrAPI.
+func credentialVersion(credentialID, raw string) (int, error) {
+	var fields struct {
+		Version *int `json:"version"`
+	}
+	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+		return 0, fmt.Errorf("%w: read the version of token credential %s: %w", ErrAPI, credentialID, err)
+	}
+	switch {
+	case fields.Version == nil:
+		return 1, nil
+	case *fields.Version == 1, *fields.Version == TokenCredentialVersion:
+		return *fields.Version, nil
 	default:
-		return found[0], nil
+		return 0, fmt.Errorf("%w: token credential %s has the unknown version %d",
+			ErrAPI, credentialID, *fields.Version)
 	}
 }
 
@@ -456,8 +499,11 @@ func wildcardSubject(subject string) bool {
 	return len(subject) > 1 && strings.HasSuffix(subject, "*")
 }
 
-// CreateTokenCredential creates the application's token credential that the
-// provider verifies for subject, and returns its id.
+// CreateTokenCredential creates the application's version 2 token credential
+// that the provider verifies for subject, and returns its id. The workload
+// sends that id as its client_id. keycard-go has no field for the version, so
+// the request sets it with option.WithJSONSet. If the created credential is
+// not version 2, the error wraps ErrAPI.
 func (s *Session) CreateTokenCredential(
 	ctx context.Context,
 	applicationID, providerID, subject string,
@@ -469,14 +515,34 @@ func (s *Session) CreateTokenCredential(
 			Type:          tokenCredential,
 			Subject:       keycard.String(subject),
 		},
-	})
+	}, option.WithJSONSet(versionKey, TokenCredentialVersion))
 	if err != nil {
 		return "", fmt.Errorf("%w: create token credential for %s: %w", ErrAPI, subject, requestError(err))
 	}
 	if created == nil || created.ID == "" {
 		return "", fmt.Errorf("%w: create token credential for %s: the response holds no credential id", ErrAPI, subject)
 	}
+	version, err := credentialVersion(created.ID, created.RawJSON())
+	if err != nil {
+		return "", err
+	}
+	if version != TokenCredentialVersion {
+		return "", fmt.Errorf("%w: the zone created token credential %s for %s as version %d, want version %d",
+			ErrAPI, created.ID, subject, version, TokenCredentialVersion)
+	}
 	return created.ID, nil
+}
+
+// DeleteTokenCredential deletes the token credential id. Every error wraps
+// ErrAPI.
+func (s *Session) DeleteTokenCredential(ctx context.Context, id string) error {
+	err := s.zones.ApplicationCredentials.Delete(ctx, id, keycard.ZoneApplicationCredentialDeleteParams{
+		ZoneID: s.Zone.ID,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: delete token credential %s: %w", ErrAPI, id, requestError(err))
+	}
+	return nil
 }
 
 func (s *Session) vaultProvider(ctx context.Context) (string, error) {

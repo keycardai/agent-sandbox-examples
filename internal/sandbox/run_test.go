@@ -536,6 +536,8 @@ func TestRun(t *testing.T) {
 					kube + "wait --for=condition=Ready pod/" + userID + " --timeout=5s\n" +
 					"kubectl KUBERC=off --context k3d-asp --namespace kube-system rollout status " +
 					"deployment/coredns --timeout=300s\n" +
+					kube + "get sandbox " + userID + " --ignore-not-found -o jsonpath={.metadata.generation}\n" +
+					kube + "annotate pod " + userID + " keycard.ai/sandbox-version= --overwrite\n" +
 					kube + "exec " + userID + " -c agent -- curl",
 			},
 			notCalls:     []string{"docker KUBERC= image", "image import", "docker KUBERC= build"},
@@ -594,15 +596,52 @@ func TestRun(t *testing.T) {
 *"get sandbox ` + userID + ` --ignore-not-found"*)
 	[[ -f $CALLS.applied ]] && echo 2 || echo 1; exit 0 ;;
 *" apply --namespace "*) touch "$CALLS.applied" ;;
+*"get pod ` + userID + ` --ignore-not-found -o jsonpath={.metadata"*) echo 1/; exit 0 ;;
 *"get pod ` + userID + ` --ignore-not-found"*) echo Running; exit 0 ;;
 esac
 `,
 			wantCalls: []string{"apply --namespace agents -f -\n" + kube + "get pod " + userID +
-				" --ignore-not-found -o jsonpath={.status.phase}\n" + kube + "get sandbox " + userID +
-				" --ignore-not-found -o jsonpath={.metadata.generation}\n" + kube + "delete pod " + userID +
-				" --wait=true\n" + listSandboxes + kube + "wait --for=create pod/" + userID},
+				" --ignore-not-found -o jsonpath={.status.phase}\n" + kube + "get pod " + userID +
+				` --ignore-not-found -o jsonpath={.metadata.annotations.keycard\.ai/sandbox-version}` + "\n" +
+				kube + "get sandbox " + userID + " --ignore-not-found -o jsonpath={.metadata.generation}\n" +
+				kube + "get configmap " + userID +
+				"-proxy-config --ignore-not-found -o jsonpath={.metadata.resourceVersion}\n" + kube +
+				"delete pod " + userID + " --wait=true\n" + listSandboxes + kube + "wait --for=create pod/" + userID},
 			wantOut: []string{
 				"Deleted the pod " + userID + ", so the controller creates it again from the sandbox's template.\n",
+			},
+		},
+		{
+			// The proxy reads its ConfigMap only at start-up. A new
+			// client_id takes effect only in a new pod.
+			name:    "proxy config changed",
+			sandbox: healthy(),
+			output:  zoneSetupOutput,
+			tool: `case "$*" in
+*"get sandbox ` + userID + ` --ignore-not-found"*) echo 1; exit 0 ;;
+*"get configmap ` + userID + `-proxy-config --ignore-not-found"*)
+	[[ -f $CALLS.applied ]] && echo 8 || echo 7; exit 0 ;;
+*" apply --namespace "*) touch "$CALLS.applied" ;;
+*"get pod ` + userID + ` --ignore-not-found -o jsonpath={.metadata"*) echo 1/7; exit 0 ;;
+*"get pod ` + userID + ` --ignore-not-found"*) echo Running; exit 0 ;;
+esac
+`,
+			wantCalls: []string{kube + "delete pod " + userID + " --wait=true\n"},
+		},
+		{
+			// A run that stops before the pod is Ready does not annotate it.
+			name:    "pod without a version",
+			sandbox: healthy(),
+			output:  zoneSetupOutput,
+			tool: `case "$*" in
+*"get sandbox ` + userID + ` --ignore-not-found"*) echo 1; exit 0 ;;
+*"get pod ` + userID + ` --ignore-not-found -o jsonpath={.metadata"*) exit 0 ;;
+*"get pod ` + userID + ` --ignore-not-found"*) echo Running; exit 0 ;;
+esac
+`,
+			wantCalls: []string{
+				kube + "delete pod " + userID + " --wait=true\n",
+				kube + "annotate pod " + userID + " keycard.ai/sandbox-version=1/ --overwrite\n",
 			},
 		},
 		{
@@ -611,6 +650,7 @@ esac
 			output:  zoneSetupOutput,
 			tool: `case "$*" in
 *"get sandbox ` + userID + ` --ignore-not-found"*) echo 1; exit 0 ;;
+*"get pod ` + userID + ` --ignore-not-found -o jsonpath={.metadata"*) echo 1/; exit 0 ;;
 *"get pod ` + userID + ` --ignore-not-found"*) echo Failed; exit 0 ;;
 esac
 `,
@@ -622,6 +662,7 @@ esac
 			output:  zoneSetupOutput,
 			tool: `case "$*" in
 *"get sandbox ` + userID + ` --ignore-not-found"*) echo 1; exit 0 ;;
+*"get pod ` + userID + ` --ignore-not-found -o jsonpath={.metadata"*) echo 1/; exit 0 ;;
 *"get pod ` + userID + ` --ignore-not-found"*) echo Running; exit 0 ;;
 esac
 `,

@@ -365,6 +365,10 @@ func ensureUserAccess(
 	return access, nil
 }
 
+// ensureTokenCredential returns the id of the subject's version 2 token
+// credential, and creates it when there is none. The version is immutable,
+// so it deletes a version 1 credential for the subject and then creates a
+// version 2 one. If the create fails, the next run creates it.
 func ensureTokenCredential(
 	ctx context.Context,
 	opts *Options,
@@ -375,22 +379,38 @@ func ensureTokenCredential(
 		opts.sayf("would create a token credential for %s", subject)
 		return "", nil
 	}
-	credentialID, err := session.FindTokenCredential(ctx, applicationID, providerID, subject)
+	found, err := session.FindTokenCredential(ctx, applicationID, providerID, subject)
 	switch {
 	case err != nil:
 		return "", fmt.Errorf("finding the token credential for %s: %w", subject, err)
-	case credentialID != "":
-		opts.sayf("found token credential %s for %s", credentialID, subject)
-		return credentialID, nil
+	case found.Version == TokenCredentialVersion:
+		opts.sayf("found token credential %s for %s", found.ID, subject)
+		return found.ID, nil
 	case opts.DryRun:
-		opts.sayf("would create a token credential for %s", subject)
+		sayWouldWrite(opts, found, subject)
 		return "", nil
+	case found.ID != "":
+		if err = session.DeleteTokenCredential(ctx, found.ID); err != nil {
+			return "", fmt.Errorf("replacing the version %d token credential for %s: %w", found.Version, subject, err)
+		}
+		opts.sayf("deleted version %d token credential %s for %s", found.Version, found.ID, subject)
 	}
-	if credentialID, err = session.CreateTokenCredential(ctx, applicationID, providerID, subject); err != nil {
+	credentialID, err := session.CreateTokenCredential(ctx, applicationID, providerID, subject)
+	if err != nil {
 		return "", fmt.Errorf("creating the token credential for %s: %w", subject, err)
 	}
 	opts.sayf("created token credential %s for %s", credentialID, subject)
 	return credentialID, nil
+}
+
+// sayWouldWrite says what a run would write for the subject's token credential.
+func sayWouldWrite(opts *Options, found TokenCredential, subject string) {
+	if found.ID == "" {
+		opts.sayf("would create a token credential for %s", subject)
+		return
+	}
+	opts.sayf("would replace version %d token credential %s for %s with a version %d one",
+		found.Version, found.ID, subject, TokenCredentialVersion)
 }
 
 // ensurePolicies makes the active policy set hold each user's policies. It

@@ -1,7 +1,8 @@
 # The proxy's configuration document, with the identity section. Only the
 # proxy container mounts it. The proxy reads it once at start-up, so an edit
-# takes effect only when the sandbox is recreated. The key is the file name
-# in the proxy's --config argument.
+# takes effect only in a new pod. `sandbox run` deletes the pod when this
+# ConfigMap changes. The key is the file name in the proxy's --config
+# argument.
 apiVersion: v1
 kind: ConfigMap
 metadata:

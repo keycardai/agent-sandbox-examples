@@ -190,11 +190,10 @@ func (l *Local) createSandbox(ctx context.Context, cfg runSettings, out *zoneset
 ) error {
 	namespace := out.K8sSandbox.Namespace
 	l.step("Creating the sandbox for " + access.UserEmail + " (user " + access.UserID + ")")
-	generation := l.sandboxGeneration(ctx, cfg.cluster, namespace, access.UserID)
 	if err := l.newSandbox(ctx, cfg, out, access); err != nil {
 		return err
 	}
-	return l.replaceStalePod(ctx, cfg.cluster, namespace, access.UserID, generation)
+	return l.replaceStalePod(ctx, cfg.cluster, namespace, access.UserID)
 }
 
 // waitForAgent waits for one user's sandbox pod.
@@ -202,7 +201,11 @@ func (l *Local) waitForAgent(ctx context.Context, cluster string, out *zonesetup
 	access zonesetup.UserAccess,
 ) error {
 	l.step("Waiting for the pod of " + access.UserEmail + "'s agent to become ready")
-	return l.waitForPod(ctx, cluster, out.K8sSandbox.Namespace, access.UserID)
+	namespace := out.K8sSandbox.Namespace
+	if err := l.waitForPod(ctx, cluster, namespace, access.UserID); err != nil {
+		return err
+	}
+	return l.markPodVersion(ctx, cluster, namespace, access.UserID)
 }
 
 // checkAgents runs the checks in the sandbox of each user in agents, and
@@ -813,31 +816,63 @@ func (l *Local) newSandbox(
 	return nil
 }
 
-// sandboxGeneration returns the metadata.generation of the Sandbox name,
-// or "" when it does not exist or cannot be read.
-func (l *Local) sandboxGeneration(ctx context.Context, cluster, namespace, name string) string {
+// sandboxVersion returns the version of what the pod of the Sandbox name is
+// made from: the Sandbox's metadata.generation and the resourceVersion of the
+// proxy's ConfigMap. The proxy reads the ConfigMap only at start-up. It
+// returns "" when the Sandbox does not exist or cannot be read.
+func (l *Local) sandboxVersion(ctx context.Context, cluster, namespace, name string) string {
+	generation := l.field(ctx, cluster, namespace, "sandbox", name, "{.metadata.generation}")
+	if generation == "" {
+		return ""
+	}
+	return generation + "/" + l.field(ctx, cluster, namespace, "configmap", name+"-proxy-config",
+		"{.metadata.resourceVersion}")
+}
+
+// field returns one field of an object, or "" when the object does not exist
+// or cannot be read.
+func (l *Local) field(ctx context.Context, cluster, namespace, kind, name, jsonpath string) string {
 	out, err := l.kubectl(ctx, cluster, nil, "--namespace", namespace,
-		"get", "sandbox", name, "--ignore-not-found", "-o", "jsonpath={.metadata.generation}")
+		"get", kind, name, "--ignore-not-found", "-o", "jsonpath="+jsonpath)
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
 }
 
+// podVersionAnnotation holds the sandboxVersion a pod was made from.
+const podVersionAnnotation = "keycard.ai/sandbox-version"
+
+// markPodVersion sets podVersionAnnotation on the pod of the Sandbox name.
+// Call it once the pod is Ready.
+func (l *Local) markPodVersion(ctx context.Context, cluster, namespace, name string) error {
+	version := l.sandboxVersion(ctx, cluster, namespace, name)
+	if _, err := l.kubectl(ctx, cluster, nil, "--namespace", namespace,
+		"annotate", "pod", name, podVersionAnnotation+"="+version, "--overwrite"); err != nil {
+		return fmt.Errorf("%w: %w", ErrPod, err)
+	}
+	return nil
+}
+
 // replaceStalePod deletes the pod of the Sandbox name when the pod has
-// finished or the Sandbox's generation differs from before. The controller
-// then creates the pod again from the template. The controller does not
-// update an existing pod, and the pod's restartPolicy is Never.
-func (l *Local) replaceStalePod(ctx context.Context, cluster, namespace, name, before string) error {
+// finished, or when its podVersionAnnotation is missing or differs from
+// sandboxVersion. The controller then creates the pod again from the
+// template. The controller does not update an existing pod, and the pod's
+// restartPolicy is Never.
+func (l *Local) replaceStalePod(ctx context.Context, cluster, namespace, name string) error {
 	out, err := l.kubectl(ctx, cluster, nil, "--namespace", namespace,
 		"get", "pod", name, "--ignore-not-found", "-o", "jsonpath={.status.phase}")
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrPod, err)
 	}
 	phase := strings.TrimSpace(string(out))
+	if phase == "" {
+		return nil
+	}
 	finished := phase == "Failed" || phase == "Succeeded"
-	changed := before != "" && l.sandboxGeneration(ctx, cluster, namespace, name) != before
-	if phase == "" || (!finished && !changed) {
+	built := l.field(ctx, cluster, namespace, "pod", name,
+		"{.metadata.annotations."+strings.ReplaceAll(podVersionAnnotation, ".", `\.`)+"}")
+	if !finished && built != "" && built == l.sandboxVersion(ctx, cluster, namespace, name) {
 		return nil
 	}
 	if _, err = l.kubectl(ctx, cluster, nil, "--namespace", namespace, "delete", "pod", name, "--wait=true"); err != nil {
