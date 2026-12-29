@@ -24,9 +24,10 @@ const (
 	// allowedURL is an endpoint every scenario lists without a credential.
 	allowedURL = "https://pypi.org/simple/"
 	// githubHost and githubUserURL are the endpoint the proxy injects the
-	// user's GitHub credential into.
+	// user's GitHub credential into. githubAPI is its resource identifier.
 	githubHost    = "api.github.com"
-	githubUserURL = "https://" + githubHost + "/user"
+	githubAPI     = "https://" + githubHost
+	githubUserURL = githubAPI + "/user"
 	// openRouterAPI is the OpenRouter resource in the zone-setup values.
 	openRouterAPI = "https://openrouter.ai/api/v1"
 	// openRouterKeyURL is OpenRouter's endpoint for the details of the
@@ -118,7 +119,9 @@ type proxyRecord struct {
 // The automated checks:
 //   - An allowed destination without a credential returns 200.
 //   - The credentialed GitHub endpoint returns an account. When
-//     KEYCARD_LOCAL_GITHUB_LOGIN is set, it must be that account.
+//     KEYCARD_LOCAL_GITHUB_LOGIN is set, it must be that account. This
+//     check is skipped only when the demo loads and lists no GitHub
+//     resource.
 //   - OpenRouter returns the API key's details. This check runs only when
 //     the zone-setup values file has an OpenRouter resource.
 //   - Each resource of the demo that sets echo gets the stored secret where
@@ -139,7 +142,9 @@ func (l *Local) Check(ctx context.Context, target CheckTarget) error {
 	}
 	since := time.Now().Add(-clockSkew)
 	report(l.checkAllowed(ctx, target))
-	report(l.checkCredentialed(ctx, target, since))
+	if l.demoUses(githubAPI) {
+		report(l.checkCredentialed(ctx, target, since))
+	}
 	if l.configured(openRouterAPI) {
 		report(l.checkOpenRouter(ctx, target, since))
 	}
@@ -150,8 +155,8 @@ func (l *Local) Check(ctx context.Context, target CheckTarget) error {
 	report(l.checkServiceAccount(ctx, target))
 	report(l.checkNetworkPolicy(ctx, target))
 	_, _ = fmt.Fprintf(l.Out, `
-  MANUAL  Open the zone's event log. Expect one credentials:issue event for
-          the credentialed check, with subject %[1]s
+  MANUAL  Open the zone's event log. Expect a credentials:issue event for
+          each credentialed check, with subject %[1]s
           and actor system:serviceaccount:%[2]s:%[1]s.
           Expect no event for the denied check.
   MANUAL  Deploy a sandbox whose proxy configuration names another enrolled
@@ -286,6 +291,15 @@ func (l *Local) checkOpenRouter(ctx context.Context, target CheckTarget, since t
 		return false, name + " did not return the API key's details"
 	}
 	return true, fmt.Sprintf("%s returned the API key %q", name, key.Data.Label)
+}
+
+// demoUses reports whether the demo lists a resource for identifier. It
+// reports true when the demo does not load, so the check runs.
+func (l *Local) demoUses(identifier string) bool {
+	scenario, err := LoadScenario(l.Root, l.demo())
+	return err != nil || slices.ContainsFunc(scenario.Resources, func(r ScenarioResource) bool {
+		return r.Identifier == identifier
+	})
 }
 
 // configured reports whether the zone-setup values file has a resource

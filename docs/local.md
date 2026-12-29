@@ -213,9 +213,10 @@ to the request. If the agent needs the variable set, set it to a
 placeholder. `sandbox` refuses a scenario whose `agent.env` names a secret
 input.
 
-The checks fetch `https://pypi.org/simple/` and `https://api.github.com/user`
-from the agent, so every scenario must list `pypi.org` and GitHub in
-`endpoints`.
+The checks fetch `https://pypi.org/simple/` from the agent, so every
+scenario must list `pypi.org` in `endpoints`. They also fetch
+`https://api.github.com/user`, unless the scenario lists no
+`https://api.github.com` resource.
 
 With a `Dockerfile`, `sandbox run` builds the agent image from the
 scenario's directory, tags it `ghcr.io/keycardai/sandbox-<name>:local-<digest>`,
@@ -240,6 +241,15 @@ scenario's directory, or zone-setup replaces the agent's token credential,
 `run` deletes the pod and the controller creates it again.
 `run` also replaces a pod whose agent exited, and a pod without the
 annotation, such as one left by a run that stopped before the pod was Ready.
+
+## The placement scenario
+
+The `placement` scenario is for testing and illustration only. It shows
+each kind of credential placement against `https://httpbin.org/anything`,
+a public echo service. Each of its resources sets a different `username`
+or `credential_placement`, and `sandbox check` reads the echo to check
+where the credential arrived. `sandbox init` asks for one value, which
+every resource uses. httpbin.org sees it, so do not use a real secret.
 
 ## The pi scenario
 

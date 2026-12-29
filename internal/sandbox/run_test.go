@@ -132,7 +132,8 @@ esac
 
 // TestCheck runs the checks against a fake sandbox. A failing check prints
 // the value it got and counts toward ErrCheck. The OpenRouter check runs only
-// when the zone-setup values file has an OpenRouter resource.
+// when the zone-setup values file has an OpenRouter resource. The GitHub
+// check is skipped only for a demo that lists no GitHub resource.
 func TestCheck(t *testing.T) {
 	t.Parallel()
 
@@ -141,10 +142,12 @@ func TestCheck(t *testing.T) {
 		sandbox    fakeSandbox
 		login      string
 		openRouter bool
-		want       []error
-		wantText   string
-		wantOut    []string
-		notOut     []string
+		// demo is the scenario.yaml of the demo, or "" for none.
+		demo     string
+		want     []error
+		wantText string
+		wantOut  []string
+		notOut   []string
 	}{
 		{
 			name:    "every check passes",
@@ -184,6 +187,18 @@ func TestCheck(t *testing.T) {
 			wantOut: []string{
 				"  FAIL  credentialed: https://openrouter.ai/api/v1/key returned 502 (proxy: exchange_denied: access_denied)\n",
 			},
+		},
+		{
+			name:    "demo without GitHub",
+			sandbox: healthy(),
+			demo: `title: no GitHub
+inputs: [{id: echo, kind: secret, prompt: Echo}]
+resources: [{identifier: https://httpbin.org/anything, credential: echo, echo: true}]
+endpoints: [{url: https://pypi.org}]
+run: {mode: checks}
+`,
+			wantOut: []string{checkOK},
+			notOut:  []string{"api.github.com"},
 		},
 		{
 			name:    "agent does not trust the proxy yet",
@@ -302,6 +317,9 @@ func TestCheck(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			local, _ := newLocal(t, sandbox.Settings{}, tc.sandbox.script())
+			if tc.demo != "" {
+				addScenario(t, local.Root, sandbox.DefaultScenario, tc.demo, false)
+			}
 			if tc.openRouter {
 				linkCharts(t, local.Root)
 				local.Store = sandbox.NewStore(sandbox.NoConfig, &sandbox.Config{Demo: sandbox.ConfigDemo{
